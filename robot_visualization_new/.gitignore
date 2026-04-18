@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+*.egg-info/
+
+# 数据文件
+*.zarr.zip
+data/
+
+# 临时脚本
+add_*.py
+fix_*.py
+*_fix.py
+complete_*.py
+ensure_*.py
+final_*.py
+layout_*.py
+maximize_*.py
+one_*.py
+replace_*.py
+adjust_*.py
+diagnose_*.py
+analyze_*.py
+debug_*.py
+simple_*.py
+test_*.py
+
+# 备份
+*.backup
+*.backup2
+
+# 导出目录
+curves_export/
+test_export/
+my_curves/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Large assets
+*.stl
+*.STL
+*.zarr.zip
+*.mp4
