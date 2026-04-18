@@ -1,0 +1,16 @@
+# viz_rerun: rerun-sdk 0.20+ expects numpy 2.x (asarray copy=). Training stacks on numpy<2 should use a separate venv.
+numpy>=2.0.0,<3.0.0
+scipy>=1.7.0
+opencv-python>=4.5.0
+imagecodecs>=2021.8.26
+zarr>=2.10.0
+numcodecs>=0.9.0
+trimesh>=3.9.0
+pyrender>=0.1.45
+PyOpenGL==3.1.0
+pillow>=8.3.0
+matplotlib>=3.4.0
+rerun-sdk>=0.16.0
+pandas>=2.0.0
+pyarrow>=12.0.0
+datasets>=2.18.0

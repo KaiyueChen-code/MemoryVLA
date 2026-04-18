@@ -1,0 +1,5 @@
+__pycache__/
+test_datasets/
+.vscode/
+tests/*.png
+*egg-info/
