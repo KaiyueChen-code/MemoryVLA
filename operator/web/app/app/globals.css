@@ -1,0 +1,382 @@
+/* Minimal, opinion-light dark UI. No CSS framework — only ~150 lines.
+   Fork freely or replace with Tailwind / shadcn if you want more. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0d1014;
+  --panel: #161b22;
+  --panel-2: #1f2730;
+  --border: #2c343d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --good: #3fb950;
+  --warn: #d29922;
+  --bad: #f85149;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button {
+  font: inherit;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #0d1014; font-weight: 600; }
+button.danger { color: var(--bad); border-color: rgba(248,81,73,0.4); }
+input, textarea {
+  font: inherit;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 10px;
+  width: 100%;
+}
+input:focus, textarea:focus { border-color: var(--accent); outline: none; }
+textarea { resize: vertical; min-height: 90px; font-family: var(--mono); font-size: 12px; }
+
+.app-header {
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 16px;
+}
+.app-header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+.app-header__brand {
+  display: inline-flex;
+  align-items: center;
+  line-height: 0;
+}
+.app-header__brand img {
+  display: block;
+  width: 28px;
+  height: 28px;
+  /* 22% matches iOS app-icon squircle — scales with any future size bump. */
+  border-radius: 22%;
+}
+.app-header__brand:hover img,
+.app-header__brand:focus-visible img {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.app-header nav { display: flex; gap: 14px; }
+.app-header nav a { color: var(--muted); }
+.app-header nav a:hover { color: var(--text); text-decoration: none; }
+.app-header .live { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.app-header .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.app-header .live[data-connected="true"]::before { background: var(--good); box-shadow: 0 0 6px var(--good); }
+.app-header__account {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.container { padding: 16px 24px; }
+
+/* --- /login chrome --------------------------------------------------- */
+/* The login page owns the whole viewport — no app-header, no container
+   padding. The root layout drops both when there is no signed-in user
+   so this stylesheet doesn't need to override either. */
+.login-shell {
+  position: relative;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: hidden;
+  background:
+    radial-gradient(1200px 600px at 50% 0%, rgba(88,166,255,0.06), transparent 60%),
+    var(--bg);
+}
+.login-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.login-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  width: 100%;
+  max-width: 360px;
+  text-align: center;
+}
+.login-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  /* Tinted off-white so the glyphs lift cleanly off the animated bg. */
+  color: #f0f6fc;
+}
+.login-title img {
+  display: block;
+  /* Same 22% squircle as the header brand — softer look on the big
+     96 px landing logo, square-edge would feel out of place against
+     the animated graph backdrop. */
+  border-radius: 22%;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+}
+.login-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(22, 27, 34, 0.72);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.login-cta:hover,
+.login-cta:focus-visible {
+  background: rgba(31, 39, 48, 0.85);
+  border-color: rgba(88, 166, 255, 0.6);
+  color: #fff;
+  text-decoration: none;
+  outline: none;
+}
+.login-cta svg { display: block; }
+.grid-2 { display: grid; gap: 16px; grid-template-columns: minmax(360px, 1fr) minmax(420px, 2fr); }
+@media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+}
+.panel h2 { margin: 0 0 12px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.stat { background: var(--panel-2); border-radius: 8px; padding: 12px; }
+.stat .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+.stat .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.session-list { list-style: none; margin: 0; padding: 0; max-height: calc(100vh - 280px); overflow: auto; }
+.session-list li {
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+}
+.session-list li:hover { background: rgba(88,166,255,0.06); }
+.session-list .session-row { display: flex; align-items: center; gap: 12px; }
+.session-list .row-link { display: flex; flex-direction: column; gap: 4px; color: var(--text); flex: 1; min-width: 0; }
+.session-list .row-link:hover { text-decoration: none; }
+.session-list .id { font-family: var(--mono); font-size: 12px; }
+.session-list .meta { font-size: 11px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
+.session-list .row-remove {
+  flex: 0 0 auto;
+  background: transparent;
+  border: 1px solid rgba(255,90,90,0.35);
+  color: rgba(255,140,140,0.9);
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
+}
+.session-list .row-remove:hover:not(:disabled) {
+  background: rgba(255,90,90,0.15);
+  color: rgb(255,170,170);
+  border-color: rgba(255,90,90,0.6);
+}
+.session-list .row-remove:disabled { opacity: 0.5; cursor: progress; }
+/* Armed state: filled red so the "click again to commit" affordance is
+ * unambiguous against the muted idle outline. Auto-reverts after 4s
+ * (see SessionList.tsx CONFIRM_WINDOW_MS). */
+.session-list .row-remove--confirming,
+.session-list .row-remove--confirming:hover:not(:disabled) {
+  background: rgba(220,60,60,0.85);
+  color: #fff;
+  border-color: rgba(220,60,60,0.95);
+  font-weight: 600;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+.badge.reviewed { background: rgba(63,185,80,0.15); color: var(--good); }
+.badge.flagged { background: rgba(248,81,73,0.18); color: var(--bad); }
+.badge.new { background: rgba(88,166,255,0.18); color: var(--accent); }
+
+.kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 16px; margin: 0; }
+.kv dt { color: var(--muted); font-size: 12px; }
+.kv dd { margin: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+
+.artifact {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px;
+  background: var(--panel-2); border-radius: 8px;
+}
+.artifact .kind { font-weight: 600; min-width: 80px; }
+.artifact .filename { flex: 1; font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact .bytes { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); }
+
+.manifest-pre {
+  background: var(--panel-2);
+  border-radius: 8px;
+  padding: 12px;
+  max-height: 320px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.video-frame {
+  width: 100%;
+  max-height: 60vh;
+  background: #000;
+  border-radius: 8px;
+}
+
+.rerun-frame {
+  position: relative;
+  width: 100%;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.rerun-frame > div { background: #000; }
+/* Thin indeterminate progress bar that lives ABOVE the canvas
+   without occluding any of Rerun's own URL / status text. Disappears
+   as soon as the viewer fires its `ready` event. */
+.rerun-frame__progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 40%,
+    var(--accent) 60%,
+    transparent 100%
+  );
+  background-size: 250% 100%;
+  animation: rerun-progress 1.4s linear infinite;
+  pointer-events: none;
+  z-index: 2;
+}
+@keyframes rerun-progress {
+  from { background-position: 120% 0; }
+  to   { background-position: -120% 0; }
+}
+.rerun-frame--error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+.rerun-frame--error p { margin: 0; max-width: 480px; text-align: center; }
+
+.empty-state { padding: 48px 16px; text-align: center; color: var(--muted); }
+.empty-state code { background: var(--panel-2); padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+.button-row { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.qr-refresh-wrap {
+  position: relative;
+  display: block;
+  width: 100%;
+  max-width: 260px;
+  margin: 0 auto;
+}
+.qr-refresh-button {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  background: #fff;
+  border: 2px solid transparent;
+  border-radius: 8px;
+}
+.qr-refresh-wrap[data-expired="true"] .qr-refresh-button span {
+  filter: grayscale(1);
+  opacity: 0.42;
+}
+.qr-refresh-button:hover:not(:disabled),
+.qr-refresh-button:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+.qr-refresh-button[data-refreshing="true"] {
+  opacity: 0.72;
+}
+.qr-refresh-button > span,
+.qr-refresh-button svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.qr-reset-overlay {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(63,185,80,0.92);
+  border-radius: 50%;
+  background: rgba(13,16,20,0.92);
+  color: var(--good);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.34);
+}
+.qr-reset-overlay svg { display: block; }
+.qr-reset-overlay:hover:not(:disabled),
+.qr-reset-overlay:focus-visible {
+  border-color: var(--good);
+  outline: none;
+}
+.qr-reset-overlay[data-refreshing="true"] svg {
+  animation: qr-reset-spin 700ms linear infinite;
+}
+@keyframes qr-reset-spin {
+  /* Lucide rotate-ccw faces counter-clockwise, so spin negative. */
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(-360deg); }
+}

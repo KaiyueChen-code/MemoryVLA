@@ -1,0 +1,471 @@
+# Addon / plugin / vendor library build rules for xr/.
+#
+# Included from xr/Makefile. Owns everything that ships INSIDE the APK
+# (Godot addons + native GDExtensions + vendored binaries) but is not
+# the Godot export itself. Project-level concerns (export targets,
+# install, run, logcat, top-level clean) stay in xr/Makefile.
+#
+# Targets exposed here:
+#   deps                   — sync pinned third-party repos into ../.deps
+#   setup-vendors          — godot-xr-tools symlink + godotopenxrvendors prepare.sh
+#   prepare-android-libs   — extract Godot's android template AARs from export_templates
+#   build-ahb              — build the AHardwareBuffer GDExtension and install both copies of the .so
+#   build-pico-openxr      — build the PICO OpenXR GDExtension used by the Pico export
+#   clean-pico-openxr-loader-stage — remove Pico-only loader staging from Android build dirs
+#   build-capture-plugins  — gradle build the Android capture plugins, drop their .aar/.jar into addons/
+#   prepare-capture-plugins — idempotent guard around build-capture-plugins (rebuilds when stale)
+#   clean-addons           — strip every addon/plugin build artifact; called by `clean` in xr/Makefile
+#
+# Variables this file expects to inherit:
+#   GRADLE_USER_HOME       — set in xr/Makefile (defaults to $(CURDIR)/.gradle)
+#
+# This file `include`s makefiles/Makefile.ffmpeg, which contributes the
+# `build-ffmpeg` / `clean-ffmpeg` targets and the FFMPEG_LIB sentinel
+# that `build-capture-plugins` depends on (spatialmp4_muxer's CMake
+# link step needs libavformat.a/libavcodec.a/libavutil.a to exist
+# before Gradle is invoked).
+#
+# It also `include`s makefiles/Makefile.pinocchio, which contributes the
+# `build-pinocchio` / `clean-pinocchio` targets and the PINOCCHIO_LIB
+# sentinel that `build-pinocchio-gdext` depends on (the wrapper's CMake
+# link step needs libpinocchio_default.so to exist before cmake --build is
+# invoked).
+
+include makefiles/Makefile.ffmpeg
+include makefiles/Makefile.pinocchio
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# Gradle command used to drive android_plugin/. Prefer the checked-in Godot
+# Android wrapper so machines do not need a globally installed `gradle` binary.
+# Override e.g. `make CAPTURE_GRADLE=gradle ...`.
+CAPTURE_GRADLE ?= ../android/build/gradlew
+
+# Capture-plugin artifacts that end up bundled in the APK. `prepare-capture-plugins`
+# rebuilds when any of these is missing or older than its sources.
+CAPTURE_PLUGIN_ARTIFACTS := \
+	addons/spatial_capture_contract/bin/contract.jar \
+	addons/capture_common/bin/capture_common-debug.aar \
+	addons/capture_common/bin/capture_common-release.aar \
+	addons/quest_capture_android/bin/questcapture-debug.aar \
+	addons/quest_capture_android/bin/questcapture-release.aar \
+	addons/pico_capture_android/bin/picocapture-debug.aar \
+	addons/pico_capture_android/bin/picocapture-release.aar \
+	addons/live-push/bin/live-push-debug.aar \
+	addons/live-push/bin/live-push-release.aar \
+	addons/spatialmp4_muxer/bin/spatialmp4_muxer-debug.aar \
+	addons/spatialmp4_muxer/bin/spatialmp4_muxer-release.aar \
+	addons/qr_scanner/bin/qrscanner-debug.aar \
+	addons/qr_scanner/bin/qrscanner-release.aar \
+	addons/qr_scanner/bin/zxing-core-3.5.3.jar
+
+# Where Godot stores its installed export templates. We look in both the macOS
+# and Linux locations; first hit wins.
+TEMPLATE_ZIPS := \
+	"$(HOME)/Library/Application Support/Godot/export_templates/4.5.1.stable/android_source.zip" \
+	"$(HOME)/.local/share/godot/export_templates/4.5.1.stable/android_source.zip"
+
+# AHB (AHardwareBuffer) GDExtension. The native build script lives in native/
+# and is responsible for the actual CMake invocation; we just decide when to
+# re-run it and where to land the resulting .so.
+AHB_DIR      := native/ahb_decoder
+AHB_SRC      := $(AHB_DIR)/CMakeLists.txt $(AHB_DIR)/build.sh $(shell find $(AHB_DIR)/src -type f 2>/dev/null)
+AHB_ADDON_SO := addons/ahb_decoder/libahb_decoder.so
+AHB_JNI_SO   := android/build/libs/release/arm64-v8a/libahb_decoder.so
+GODOT_MUJOCO_DIR      := native/godot_mujoco
+GODOT_MUJOCO_SRC      := $(GODOT_MUJOCO_DIR)/CMakeLists.txt $(GODOT_MUJOCO_DIR)/build.sh $(shell find $(GODOT_MUJOCO_DIR)/src -type f 2>/dev/null)
+GODOT_MUJOCO_ADDON_SO := addons/godot_mujoco/bin/libgodot_mujoco.so
+GODOT_MUJOCO_ADDON_LIB := addons/godot_mujoco/bin/libmujoco.so
+GODOT_MUJOCO_JNI_SO := android/build/libs/arm64-v8a/libgodot_mujoco.so
+GODOT_MUJOCO_JNI_LIB := android/build/libs/arm64-v8a/libmujoco.so
+PICO_OPENXR_DIR := native/pico_openxr
+PICO_OPENXR_SRC := $(PICO_OPENXR_DIR)/CMakeLists.txt $(PICO_OPENXR_DIR)/build.sh $(shell find $(PICO_OPENXR_DIR)/src -type f 2>/dev/null)
+PICO_OPENXR_ADDON_SO := addons/pico_openxr/libpico_openxr.so
+PICO_OPENXR_JNI_SO := android/build/libs/arm64-v8a/libpico_openxr.so
+# Pinocchio GDExtension wrapper. Same install layout as AHB / PICO OpenXR;
+# the underlying libpinocchio_default.so comes from build-pinocchio (see
+# Makefile.pinocchio) and is staged alongside the wrapper.
+PINOCCHIO_DIR := native/pinocchio
+PINOCCHIO_SRC := $(PINOCCHIO_DIR)/CMakeLists.txt $(PINOCCHIO_DIR)/build.sh $(shell find $(PINOCCHIO_DIR)/src -type f 2>/dev/null)
+PINOCCHIO_ADDON_SO := addons/pinocchio/libpinocchio_gd.so
+PINOCCHIO_ADDON_CORE_SO := addons/pinocchio/libpinocchio_default.so
+PINOCCHIO_JNI_SO := android/build/libs/arm64-v8a/libpinocchio_gd.so
+PINOCCHIO_JNI_CORE_SO := android/build/libs/arm64-v8a/libpinocchio_default.so
+PICO_OPENXR_LOADER_VERSION := 3.0.0-20250422
+PICO_OPENXR_LOADER_SHA256 := 79882748101e096550f9eccac59f4c4ea6eb99c500001975abe7736bb54d4033
+PICO_OPENXR_LOADER_SRC ?= thirdparty/pico_openxr_loader/$(PICO_OPENXR_LOADER_VERSION)/arm64-v8a/libopenxr_loader.so
+PICO_OPENXR_LOADER_JNI_SO := android/build/libs/pico/arm64-v8a/libopenxr_loader.so
+PICO_OPENXR_LOADER_LEGACY_JNI_SO := android/build/libs/release/arm64-v8a/libopenxr_loader.so
+DEPS_SCRIPT ?= ../scripts/sync_deps.sh
+# Shared dependency cache root. Defaults to <worktree>/.deps. Set
+# OPERATOR_DEPS_CACHE_ROOT=~/.cache/operator/deps in your shell to share the
+# godot-cpp / ffmpeg / godot-xr-tools source + build artifacts across branches
+# and conductor worktrees instead of rebuilding per-checkout.
+OPERATOR_DEPS_CACHE_ROOT ?= ../.deps
+OPERATOR_DEPS_CACHE_ROOT_ABS := $(abspath $(OPERATOR_DEPS_CACHE_ROOT))
+DEPS_SRC_DIR := $(abspath $(OPERATOR_DEPS_CACHE_ROOT)/src)
+DEPS_BUILD_DIR := $(abspath $(OPERATOR_DEPS_CACHE_ROOT)/build)
+GODOT_XR_TOOLS_ADDON := $(DEPS_SRC_DIR)/godot-xr-tools/addons/godot-xr-tools
+GODOT_CPP_BUILD_DIR := $(DEPS_BUILD_DIR)/godot-cpp
+
+# ---------------------------------------------------------------------------
+# Phony targets exposed to xr/Makefile
+# ---------------------------------------------------------------------------
+
+.PHONY: deps setup-vendors prepare-android-libs build-ahb build-godot-mujoco build-pico-openxr prepare-pico-openxr-loader clean-pico-openxr-loader-stage build-capture-plugins prepare-capture-plugins build-pinocchio-gdext clean-addons
+
+# ---------------------------------------------------------------------------
+# Third-party vendored addons
+# ---------------------------------------------------------------------------
+# Third-party source checkouts are pulled from upstream into repo-level .deps
+# instead of being vendored or tracked as git submodules:
+#
+#   addons/godot-xr-tools     — .deps/src/godot-xr-tools, exposed here via
+#                               a symlink so Godot sees it under res://addons/
+#                               without bloating the repo.
+#   addons/godotopenxrvendors — prebuilt binaries fetched by `prepare.sh`
+#                               from a pinned GitHub release of
+#                               GodotVR/godot_openxr_vendors.
+#
+# Run this once after `git clone`, and again after a checkout that bumps
+# either pinned version. Both steps are idempotent (fast no-op when already
+# in sync).
+#
+# To upgrade godot-xr-tools / godot-cpp / FFmpeg:
+#   edit scripts/sync_deps.sh pins, run `make deps`, then commit the script.
+# To upgrade godotopenxrvendors:
+#   edit UPSTREAM_TAG in addons/godotopenxrvendors/prepare.sh and re-run --force.
+deps:
+	$(DEPS_SCRIPT)
+
+setup-vendors:
+	@if [ ! -d "$(GODOT_XR_TOOLS_ADDON)" ]; then \
+		$(DEPS_SCRIPT) godot-xr-tools; \
+	fi
+	@if [ -L addons/godot-xr-tools ] || [ ! -e addons/godot-xr-tools ]; then \
+		rm -f addons/godot-xr-tools; \
+		ln -s "$(GODOT_XR_TOOLS_ADDON)" addons/godot-xr-tools; \
+	else \
+		echo "[setup-vendors] addons/godot-xr-tools exists and is not a symlink" >&2; \
+		exit 1; \
+	fi
+	@echo "[setup-vendors] godot-xr-tools $$(cat addons/godot-xr-tools/plugin.cfg | awk -F'\"' '/^version/{print $$2}') ready"
+	./addons/godotopenxrvendors/prepare.sh
+
+# ---------------------------------------------------------------------------
+# Godot Android template AARs
+# ---------------------------------------------------------------------------
+# The android/build Gradle project depends on godot-lib.template_{debug,release}.aar
+# which Godot ships *inside* its export-template zip rather than in the AAR
+# repo. Extract them on demand from whichever installation path exists.
+prepare-android-libs:
+	@set -e; \
+	LIB_DEBUG="android/build/libs/debug/godot-lib.template_debug.aar"; \
+	LIB_RELEASE="android/build/libs/release/godot-lib.template_release.aar"; \
+	if [ -f $$LIB_DEBUG ] && [ -f $$LIB_RELEASE ]; then exit 0; fi; \
+	for ZIP in $(TEMPLATE_ZIPS); do \
+		if [ -f "$$ZIP" ]; then TEMPLATE_ZIP="$$ZIP"; break; fi; \
+	done; \
+	if [ -z "$$TEMPLATE_ZIP" ]; then echo "Missing Android template zip (4.5.1.stable). Install export templates in Godot."; exit 1; fi; \
+	echo "Extracting Godot Android template AARs from $$TEMPLATE_ZIP"; \
+	mkdir -p android/build/libs/debug android/build/libs/release; \
+	unzip -o "$$TEMPLATE_ZIP" "libs/debug/godot-lib.*.aar" -d android/build >/dev/null; \
+	unzip -o "$$TEMPLATE_ZIP" "libs/release/godot-lib.*.aar" -d android/build >/dev/null
+
+# ---------------------------------------------------------------------------
+# AHB GDExtension (native/ahb_decoder)
+# ---------------------------------------------------------------------------
+# Sources changed → run build.sh (needs ANDROID_NDK). Two install paths:
+#   - addons/ahb_decoder/libahb_decoder.so  — picked up by Godot at runtime
+#   - android/build/libs/release/arm64-v8a/libahb_decoder.so  — packaged
+#     into the APK by Gradle's release.jniLibs.srcDirs
+# We copy the addon .so to the JNI path so build.sh's own (stale) JNI_DST
+# doesn't get in the way.
+$(AHB_ADDON_SO): $(AHB_SRC)
+	@if [ -z "$$ANDROID_NDK" ] && [ -z "$$ANDROID_NDK_HOME" ]; then \
+	    if [ -f "$@" ]; then \
+	        echo "[ahb] sources newer than $@ but ANDROID_NDK not set — keeping stale .so. 'export ANDROID_NDK=…' to rebuild."; \
+	        exit 0; \
+	    fi; \
+	    echo "[ahb] ANDROID_NDK (or ANDROID_NDK_HOME) must be set to build $@" >&2; \
+	    exit 1; \
+	fi; \
+	OPERATOR_DEPS_CACHE_ROOT="$(OPERATOR_DEPS_CACHE_ROOT_ABS)" $(AHB_DIR)/build.sh Release
+
+$(AHB_JNI_SO): $(AHB_ADDON_SO)
+	@mkdir -p $(@D)
+	@cp -f $< $@
+	@echo "[ahb] installed $@"
+
+build-ahb: $(AHB_ADDON_SO) $(AHB_JNI_SO)
+
+# ---------------------------------------------------------------------------
+# Godot MuJoCo GDExtension (native/godot_mujoco)
+# ---------------------------------------------------------------------------
+$(GODOT_MUJOCO_ADDON_SO): $(GODOT_MUJOCO_SRC)
+	@if [ -z "$$ANDROID_NDK" ] && [ -z "$$ANDROID_NDK_HOME" ]; then \
+	    if [ -f "$@" ]; then \
+	        echo "[godot-mujoco] sources newer than $@ but ANDROID_NDK not set — keeping stale .so. 'export ANDROID_NDK=…' to rebuild."; \
+	        exit 0; \
+	    fi; \
+	    echo "[godot-mujoco] ANDROID_NDK (or ANDROID_NDK_HOME) must be set to build $@" >&2; \
+	    exit 1; \
+	fi; \
+	OPERATOR_DEPS_CACHE_ROOT="$(OPERATOR_DEPS_CACHE_ROOT_ABS)" $(GODOT_MUJOCO_DIR)/build.sh Release
+
+$(GODOT_MUJOCO_ADDON_LIB): $(GODOT_MUJOCO_ADDON_SO)
+	@test -s $@ || { echo "[godot-mujoco] missing $@ after build" >&2; exit 1; }
+
+$(GODOT_MUJOCO_JNI_SO): $(GODOT_MUJOCO_ADDON_SO)
+	@mkdir -p $(@D)
+	@cp -f $< $@
+	@echo "[godot-mujoco] installed $@"
+
+$(GODOT_MUJOCO_JNI_LIB): $(GODOT_MUJOCO_ADDON_LIB)
+	@mkdir -p $(@D)
+	@cp -f $< $@
+	@echo "[godot-mujoco] installed $@"
+
+build-godot-mujoco: $(GODOT_MUJOCO_ADDON_SO) $(GODOT_MUJOCO_ADDON_LIB) $(GODOT_MUJOCO_JNI_SO) $(GODOT_MUJOCO_JNI_LIB)
+
+# ---------------------------------------------------------------------------
+# PICO OpenXR GDExtension (native/pico_openxr)
+# ---------------------------------------------------------------------------
+# This extension owns XR_PICO_camera_image / motion tracking / body tracking.
+# Rebuild it for Pico exports so Godot does not package a stale addon .so.
+$(PICO_OPENXR_ADDON_SO): $(PICO_OPENXR_SRC)
+	@if [ -z "$$ANDROID_NDK" ] && [ -z "$$ANDROID_NDK_HOME" ]; then \
+	    if [ -f "$@" ]; then \
+	        echo "[pico-openxr] sources newer than $@ but ANDROID_NDK not set — keeping stale .so. 'export ANDROID_NDK=…' to rebuild."; \
+	        exit 0; \
+	    fi; \
+	    echo "[pico-openxr] ANDROID_NDK (or ANDROID_NDK_HOME) must be set to build $@" >&2; \
+	    exit 1; \
+	fi; \
+	OPERATOR_DEPS_CACHE_ROOT="$(OPERATOR_DEPS_CACHE_ROOT_ABS)" $(PICO_OPENXR_DIR)/build.sh Release
+
+$(PICO_OPENXR_JNI_SO): $(PICO_OPENXR_ADDON_SO)
+	@mkdir -p $(@D)
+	@cp -f $< $@
+	@echo "[pico-openxr] installed $@"
+
+prepare-pico-openxr-loader:
+	@if [ ! -s "$(PICO_OPENXR_LOADER_SRC)" ]; then \
+	    echo "[pico-openxr] missing PICO OpenXR loader: $(PICO_OPENXR_LOADER_SRC)" >&2; \
+	    echo "[pico-openxr] restore the thirdparty loader or set PICO_OPENXR_LOADER_SRC explicitly." >&2; \
+	    exit 1; \
+	fi
+	@set -e; \
+	if command -v shasum >/dev/null 2>&1; then \
+	    actual=$$(shasum -a 256 "$(PICO_OPENXR_LOADER_SRC)" | awk '{print $$1}'); \
+	elif command -v sha256sum >/dev/null 2>&1; then \
+	    actual=$$(sha256sum "$(PICO_OPENXR_LOADER_SRC)" | awk '{print $$1}'); \
+	else \
+	    echo "[pico-openxr] shasum or sha256sum is required to verify $(PICO_OPENXR_LOADER_SRC)" >&2; \
+	    exit 1; \
+	fi; \
+	if [ "$$actual" != "$(PICO_OPENXR_LOADER_SHA256)" ]; then \
+	    echo "[pico-openxr] unexpected PICO loader checksum for $(PICO_OPENXR_LOADER_SRC)" >&2; \
+	    echo "[pico-openxr] expected $(PICO_OPENXR_LOADER_SHA256)" >&2; \
+	    echo "[pico-openxr] actual   $$actual" >&2; \
+	    exit 1; \
+	fi
+	@rm -f "$(PICO_OPENXR_LOADER_LEGACY_JNI_SO)"
+	@mkdir -p $$(dirname "$(PICO_OPENXR_LOADER_JNI_SO)")
+	@cp -f "$(PICO_OPENXR_LOADER_SRC)" "$(PICO_OPENXR_LOADER_JNI_SO)"
+	@echo "[pico-openxr] installed PICO loader $(PICO_OPENXR_LOADER_JNI_SO)"
+
+build-pico-openxr: $(PICO_OPENXR_ADDON_SO) $(PICO_OPENXR_JNI_SO) prepare-pico-openxr-loader
+
+clean-pico-openxr-loader-stage:
+	@rm -f \
+		$(PICO_OPENXR_LOADER_JNI_SO) \
+		$(PICO_OPENXR_LOADER_LEGACY_JNI_SO)
+
+# ---------------------------------------------------------------------------
+# Pinocchio GDExtension wrapper (native/pinocchio)
+# ---------------------------------------------------------------------------
+# The wrapper is a thin Godot binding around stack-of-tasks/pinocchio. The
+# Pinocchio + Eigen3 + Boost build itself is owned by Makefile.pinocchio
+# (target `build-pinocchio`); this sentinel only covers the GDExtension .so.
+#
+# Two install paths (mirrors build-ahb):
+#   - addons/pinocchio/libpinocchio_gd.so        — Godot's GDExtension loader
+#   - addons/pinocchio/libpinocchio_default.so   — runtime dep declared in
+#                                                  pinocchio.gdextension
+#   - android/build/libs/arm64-v8a/lib*.so       — packaged by Gradle's
+#                                                  release.jniLibs.srcDirs
+#
+# `build-pinocchio-gdext` is opt-in: it is NOT wired into build-quest /
+# build-pico / build-androidxr by default, because Pinocchio's full
+# toolchain (NDK r26+ AND a vcpkg checkout) takes ~10-20 min to bootstrap
+# on first run. Add it as a prerequisite once the addon is actually
+# referenced by a scene.
+$(PINOCCHIO_ADDON_SO): $(PINOCCHIO_SRC) $(PINOCCHIO_LIB)
+	@if [ -z "$$ANDROID_NDK" ] && [ -z "$$ANDROID_NDK_HOME" ] && [ -z "$$ANDROID_NDK_ROOT" ]; then \
+	    if [ -f "$@" ]; then \
+	        echo "[pinocchio-gdext] sources newer than $@ but ANDROID_NDK not set — keeping stale .so. 'export ANDROID_NDK=…' to rebuild."; \
+	        exit 0; \
+	    fi; \
+	    echo "[pinocchio-gdext] ANDROID_NDK / ANDROID_NDK_HOME / ANDROID_NDK_ROOT must be set to build $@" >&2; \
+	    exit 1; \
+	fi; \
+	OPERATOR_DEPS_CACHE_ROOT="$(OPERATOR_DEPS_CACHE_ROOT_ABS)" $(PINOCCHIO_DIR)/build.sh Release
+
+# Wrapper build.sh already drops the wrapper + libpinocchio_default.so into
+# android/build/libs/<abi>/ AND into addons/pinocchio/, so the JNI sentinels
+# only need to depend on the addon .so to stay in sync.
+$(PINOCCHIO_JNI_SO): $(PINOCCHIO_ADDON_SO)
+	@test -f "$@" || { echo "[pinocchio-gdext] $@ missing after build.sh ran" >&2; exit 1; }
+	@echo "[pinocchio-gdext] installed $@"
+
+$(PINOCCHIO_ADDON_CORE_SO): $(PINOCCHIO_ADDON_SO)
+	@test -f "$@" || { echo "[pinocchio-gdext] $@ missing after build.sh ran" >&2; exit 1; }
+
+$(PINOCCHIO_JNI_CORE_SO): $(PINOCCHIO_ADDON_SO)
+	@test -f "$@" || { echo "[pinocchio-gdext] $@ missing after build.sh ran" >&2; exit 1; }
+
+build-pinocchio-gdext: $(PINOCCHIO_ADDON_SO) $(PINOCCHIO_ADDON_CORE_SO) $(PINOCCHIO_JNI_SO) $(PINOCCHIO_JNI_CORE_SO)
+
+# ---------------------------------------------------------------------------
+# SpatialMP4 capture Android plugins
+# ---------------------------------------------------------------------------
+# Migrated Gradle project lives at android_plugin/. After build, copy the
+# resulting AARs / contract JAR into the matching addons/.../bin/ paths so
+# the Godot Android export picks them up.
+#
+# spatialmp4_muxer's CMake (src/main/cpp/CMakeLists.txt) fails with a
+# FATAL_ERROR if FFmpeg's static libs aren't already on disk, so depend
+# on the ffmpeg sentinel produced by Makefile.ffmpeg.
+build-capture-plugins: $(FFMPEG_LIB)
+	@mkdir -p $(GRADLE_USER_HOME) \
+		addons/spatial_capture_contract/bin \
+		addons/capture_common/bin \
+		addons/quest_capture_android/bin \
+		addons/pico_capture_android/bin \
+		addons/live-push/bin \
+		addons/spatialmp4_muxer/bin \
+		addons/qr_scanner/bin
+	cd android_plugin && OPERATOR_DEPS_CACHE_ROOT="$(OPERATOR_DEPS_CACHE_ROOT_ABS)" GRADLE_USER_HOME=$(GRADLE_USER_HOME) $(CAPTURE_GRADLE) \
+		:contract:jar \
+		:capture_common:assembleDebug :capture_common:assembleRelease \
+		:questcapture:assembleDebug :questcapture:assembleRelease \
+		:picocapture:assembleDebug :picocapture:assembleRelease \
+		:live_feed_server:assembleDebug :live_feed_server:assembleRelease \
+		:spatialmp4_muxer:assembleDebug :spatialmp4_muxer:assembleRelease \
+		:qrscanner:assembleDebug :qrscanner:assembleRelease \
+		:qrscanner:copyRuntimeDependencies
+		cp -f android_plugin/contract/build/libs/contract.jar \
+			addons/spatial_capture_contract/bin/contract.jar
+		cp -f android_plugin/capture_common/build/outputs/aar/capture_common-debug.aar \
+			addons/capture_common/bin/capture_common-debug.aar
+		cp -f android_plugin/capture_common/build/outputs/aar/capture_common-release.aar \
+			addons/capture_common/bin/capture_common-release.aar
+		cp -f android_plugin/questcapture/build/outputs/aar/questcapture-debug.aar \
+			addons/quest_capture_android/bin/questcapture-debug.aar
+	cp -f android_plugin/questcapture/build/outputs/aar/questcapture-release.aar \
+		addons/quest_capture_android/bin/questcapture-release.aar
+	cp -f android_plugin/picocapture/build/outputs/aar/picocapture-debug.aar \
+		addons/pico_capture_android/bin/picocapture-debug.aar
+	cp -f android_plugin/picocapture/build/outputs/aar/picocapture-release.aar \
+		addons/pico_capture_android/bin/picocapture-release.aar
+	cp -f android_plugin/live_feed_server/build/outputs/aar/live_feed_server-debug.aar \
+		addons/live-push/bin/live-push-debug.aar
+	cp -f android_plugin/live_feed_server/build/outputs/aar/live_feed_server-release.aar \
+		addons/live-push/bin/live-push-release.aar
+	cp -f android_plugin/spatialmp4_muxer/build/outputs/aar/spatialmp4_muxer-debug.aar \
+		addons/spatialmp4_muxer/bin/spatialmp4_muxer-debug.aar
+	cp -f android_plugin/spatialmp4_muxer/build/outputs/aar/spatialmp4_muxer-release.aar \
+		addons/spatialmp4_muxer/bin/spatialmp4_muxer-release.aar
+	cp -f android_plugin/qrscanner/build/outputs/aar/qrscanner-debug.aar \
+		addons/qr_scanner/bin/qrscanner-debug.aar
+	cp -f android_plugin/qrscanner/build/outputs/aar/qrscanner-release.aar \
+		addons/qr_scanner/bin/qrscanner-release.aar
+	cp -f android_plugin/qrscanner/build/outputs/runtime-libs/core-3.5.3.jar \
+		addons/qr_scanner/bin/zxing-core-3.5.3.jar
+
+# Skip the Gradle build when every artifact is present and newer than the
+# Gradle source tree. Anything else triggers a rebuild.
+prepare-capture-plugins:
+	@set -e; \
+	missing=0; \
+	stale=0; \
+	for artifact in $(CAPTURE_PLUGIN_ARTIFACTS); do \
+		if [ ! -s "$$artifact" ]; then \
+			echo "[capture] missing $$artifact"; \
+			missing=1; \
+		fi; \
+	done; \
+	if [ "$$missing" -eq 0 ]; then \
+		for artifact in $(CAPTURE_PLUGIN_ARTIFACTS); do \
+			newer=$$(find android_plugin -type f \
+				! -path '*/.gradle/*' \
+				! -path '*/.kotlin/*' \
+				! -path '*/build/*' \
+				! -path '*/.cxx/*' \
+				! -path '*/scripts/build_ffmpeg_android/*' \
+				-newer "$$artifact" -print -quit); \
+			if [ -n "$$newer" ]; then \
+				echo "[capture] source newer than $$artifact: $$newer"; \
+				stale=1; \
+				break; \
+			fi; \
+		done; \
+	fi; \
+	if [ "$$missing" -eq 1 ] || [ "$$stale" -eq 1 ]; then \
+		$(MAKE) build-capture-plugins; \
+	else \
+		echo "[capture] addon binaries ready"; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Addon-side clean
+# ---------------------------------------------------------------------------
+# Called by `clean` in xr/Makefile. Strips every artifact owned by this file,
+# leaves project-level outputs (.godot/, .gradle/, build/, android/build/*)
+# to the main Makefile. Chains through to clean-ffmpeg (from Makefile.ffmpeg)
+# which knows about the ffmpeg checkout/install layout.
+clean-addons:
+	@if [ -f android_plugin/settings.gradle.kts ]; then \
+		cd android_plugin && GRADLE_USER_HOME=$(GRADLE_USER_HOME) $(CAPTURE_GRADLE) clean >/dev/null 2>&1 || true; \
+	fi
+	rm -rf \
+		android_plugin/.gradle \
+		android_plugin/.kotlin \
+		android_plugin/build \
+		android_plugin/contract/build \
+		android_plugin/capture_common/build \
+		android_plugin/questcapture/.cxx \
+		android_plugin/questcapture/build \
+		android_plugin/picocapture/.cxx \
+		android_plugin/picocapture/build \
+		android_plugin/live_feed_server/build \
+		android_plugin/spatialmp4_muxer/.cxx \
+		android_plugin/spatialmp4_muxer/build \
+		android_plugin/qrscanner/build \
+		native/godot_mujoco/build-* \
+		native/pico_openxr/build-* \
+		native/pinocchio/build-*
+		# $(GODOT_CPP_BUILD_DIR)
+	rm -f \
+		addons/ahb_decoder/*.so \
+		addons/godot_mujoco/bin/*.so \
+		addons/pico_openxr/*.so \
+		addons/pinocchio/*.so \
+		android/build/libs/arm64-v8a/libpico_openxr.so \
+		android/build/libs/arm64-v8a/libpinocchio_gd.so \
+		android/build/libs/arm64-v8a/libpinocchio_default.so \
+		android/build/libs/arm64-v8a/libgodot_mujoco.so \
+		android/build/libs/arm64-v8a/libmujoco.so \
+		$(PICO_OPENXR_LOADER_JNI_SO) \
+		$(PICO_OPENXR_LOADER_LEGACY_JNI_SO) \
+		addons/capture_common/bin/*.aar \
+		addons/quest_capture_android/bin/*.aar \
+		addons/pico_capture_android/bin/*.aar \
+		addons/live-push/bin/*.aar \
+		addons/spatial_capture_contract/bin/*.jar \
+		addons/spatialmp4_muxer/bin/*.aar \
+		addons/qr_scanner/bin/*.aar \
+		addons/qr_scanner/bin/*.jar

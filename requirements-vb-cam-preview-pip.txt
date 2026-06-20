@@ -1,0 +1,8 @@
+# Pip packages layered on top of conda (also listed under `pip:` in environment_vb-cam-preview.yml).
+# Prefer: conda env create -f environment_vb-cam-preview.yml
+# If you already have Python+OpenCV elsewhere, you can pip install only these:
+antlr4-python3-runtime==4.9.3
+omegaconf==2.3.0
+pyudev==0.24.4
+PyYAML==6.0.3
+v4l2-python3==0.3.5

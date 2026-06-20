@@ -1,0 +1,119 @@
+# Rust
+robot/target/
+
+# Godot
+xr/.godot/
+xr/.gradle
+xr/android/build/build/
+xr/android/build/.gradle
+xr/android/build/.kotlin/
+xr/android/build/.cxx/
+xr/android/build/.externalNativeBuild/
+xr/android/build/assets/
+xr/android/build/libs/
+xr/android/build/outputs/
+xr/android/build/intermediates/
+xr/android/build/local.properties
+xr/build/
+xr/addons/ahb_decoder/*.so
+xr/native/ahb_decoder/build-*/
+xr/addons/godot_mujoco/bin/*.so
+xr/native/godot_mujoco/build-*/
+xr/native/godot_mujoco/godot-cpp
+*.import
+*.uid
+
+# Local agent/session files
+crash.log
+
+# Tmp files
+tmp*
+
+# Local hidden dependency checkouts and native build output.
+.deps
+.deps/
+
+# Web workspace dependency/build output.
+web/node_modules
+web/.next/
+web/app/.next/
+web/modules/*/dist/
+web/data/
+web/app/data/
+*.tsbuildinfo
+
+# Python bytecode (sidecars in web/app/scripts, etc.)
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# conductor
+conductor-terminal.log
+conductor.log
+.conductor/state/
+.conductor/worktrees/
+
+# tests output
+tests/logs
+
+# SO-101 mesh STLs (fetched by examples/mujuco-arm-so101/prepare.sh
+# from upstream mujoco_menagerie — kept out of the repo to save ~17 MB)
+examples/mujuco-arm-so101/assets/so101/assets/*.stl
+
+# godot_openxr_vendors prebuilt binaries (fetched by
+# xr/addons/godotopenxrvendors/prepare.sh from upstream release —
+# kept out of the repo to save ~18 MB).
+xr/addons/godotopenxrvendors/.bin
+
+# Android plugin rebuild outputs. Source lives under xr/android_plugin.
+xr/android_plugin/.gradle/
+xr/android_plugin/.kotlin/
+xr/android_plugin/local.properties
+xr/android_plugin/**/build/
+xr/android_plugin/**/.cxx/
+xr/android_plugin/**/.externalNativeBuild/
+xr/android_plugin/**/local.properties
+xr/android_plugin/scripts/build_ffmpeg_android/
+
+# Generated from xr/android_plugin by `make build-capture-plugins`.
+xr/addons/capture_common/bin/*.aar
+xr/addons/quest_capture_android/bin/*.aar
+xr/addons/pico_capture_android/bin/*.aar
+xr/addons/live-push/bin/*.aar
+xr/addons/spatial_capture_contract/bin/*.jar
+xr/addons/spatialmp4_muxer/bin/*.aar
+xr/addons/qr_scanner/bin/*.aar
+xr/addons/qr_scanner/bin/*.jar
+xr/addons/pico_openxr/*.so
+xr/native/pico_openxr/build-*/
+
+# pinocchio addon artifacts (built by `make -C xr build-pinocchio-gdext`)
+xr/addons/pinocchio/*.so
+xr/native/pinocchio/build-*/
+xr/native/pinocchio/godot-cpp
+
+# pinocchio_demo is a downstream verification harness — keep its symlinks +
+# the committed Godot Android template out of git. The whole project is
+# regenerable from echoxr layout + the operator addon.
+examples/pinocchio_demo/
+
+# claude
+*.lock
+settings.local.json
+
+# soft link, ignore 
+xr/addons/godot-xr-tools
+xr/native/ahb_decoder/godot-cpp
+xr/native/pico_openxr/godot-cpp
+
+# release artifacts
+xr/dist/
+tests/results/

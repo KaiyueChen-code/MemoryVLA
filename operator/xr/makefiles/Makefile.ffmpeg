@@ -1,0 +1,155 @@
+# Cross-compiled FFmpeg for spatialmp4_muxer (Android arm64-v8a).
+#
+# Included from xr/Makefile (via Makefile.addons). The actual heavy lifting
+# — prepare source worktree, patch, configure, make — lives in
+#   android_plugin/scripts/build_android_ffmpeg.sh
+# which is shared between Makefile-driven and ad-hoc invocations. This file
+# layers idempotency, sibling-repo auto-discovery, and clean wiring on top.
+#
+# Targets exposed here:
+#   build-ffmpeg   — build & install (no-op if libavformat.a already there)
+#   clean-ffmpeg   — nuke the install tree and the script's checkout/build dir
+#   ffmpeg-info    — print where ffmpeg would be built and its current status
+#
+# Variables (override on the make command line or in the environment):
+#   FFMPEG_VERSION            default 8.1.1     — git tag = n${FFMPEG_VERSION}
+#   FFMPEG_TAG                default n${FFMPEG_VERSION}
+#   OPERATOR_DEPS_CACHE_ROOT  default ../.deps  — shared dep cache root, see
+#                             Makefile.addons. Point at e.g.
+#                             ~/.cache/operator/deps to share the ffmpeg
+#                             source + build cache across branches/worktrees.
+#                             FFMPEG_SOURCE and FFMPEG_BUILD_DIR derive from
+#                             this unless overridden directly.
+#   FFMPEG_SOURCE             default $(OPERATOR_DEPS_CACHE_ROOT)/src/ffmpeg
+#                             Pinned source checkout used as the clean source tree.
+#   FFMPEG_BUILD_DIR          default $(OPERATOR_DEPS_CACHE_ROOT)/build/ffmpeg
+#                             Per-ABI worktree, configure output, and install root.
+#   ANDROID_ABI               default arm64-v8a — only arm64-v8a is wired today
+#   ANDROID_API               default 29
+#   SPATIALMP4_ROOT           default = first match below
+#                             Used as the source of the two patches
+#                             scripts/ffmpeg_8_1_1_{read,enc}.patch.
+#   ANDROID_NDK_HOME / ANDROID_NDK_ROOT
+#                             NDK location; one of them must be set.
+
+FFMPEG_VERSION ?= 8.1.1
+FFMPEG_TAG     ?= n$(FFMPEG_VERSION)
+# OPERATOR_DEPS_CACHE_ROOT is normally inherited from Makefile.addons
+# (?= ../.deps). Re-declare here so this file still works when included or
+# invoked directly, and so that
+#   OPERATOR_DEPS_CACHE_ROOT=~/.cache/operator/deps make build-ffmpeg
+# redirects both the pinned ffmpeg checkout and its per-ABI build/install tree
+# out of the worktree and into a shared cache that survives `make clean` /
+# branch switches.
+OPERATOR_DEPS_CACHE_ROOT ?= ../.deps
+FFMPEG_SOURCE  ?= $(abspath $(OPERATOR_DEPS_CACHE_ROOT)/src/ffmpeg)
+FFMPEG_BUILD_DIR ?= $(abspath $(OPERATOR_DEPS_CACHE_ROOT)/build/ffmpeg)
+ANDROID_ABI    ?= arm64-v8a
+ANDROID_API    ?= 29
+
+# Where the final static archives + headers land. Both this path and the
+# CMakeLists FATAL_ERROR check in spatialmp4_muxer's CMakeLists.txt have to
+# stay in sync.
+FFMPEG_INSTALL := $(FFMPEG_BUILD_DIR)/$(ANDROID_ABI)/install
+FFMPEG_LIB     := $(FFMPEG_INSTALL)/lib/libavformat.a
+FFMPEG_WORKTREE := $(FFMPEG_BUILD_DIR)/$(ANDROID_ABI)/src
+
+# Build script (single source of truth for the configure flags + toolchain
+# setup). Make stays out of its way and just decides when to invoke it.
+FFMPEG_BUILD_SCRIPT := android_plugin/scripts/build_android_ffmpeg.sh
+
+# SpatialMP4 holds the two ffmpeg patches we apply on top of vanilla n8.1.1.
+# Keep it in Operator's shared dependency cache, matching ffmpeg/godot-cpp.
+# Override SPATIALMP4_ROOT only for temporary local experiments.
+SPATIALMP4_ROOT ?= $(abspath $(OPERATOR_DEPS_CACHE_ROOT)/src/SpatialMP4)
+SPATIALMP4_CANDIDATES := $(SPATIALMP4_ROOT)
+SPATIALMP4_PATCH_DEPS := $(wildcard $(SPATIALMP4_ROOT)/scripts/ffmpeg_8_1_1_read.patch) \
+                         $(wildcard $(SPATIALMP4_ROOT)/scripts/ffmpeg_8_1_1_enc.patch)
+
+.PHONY: build-ffmpeg clean-ffmpeg ffmpeg-info
+
+build-ffmpeg: $(FFMPEG_LIB)
+
+# Sentinel rule. The build script + patches are required to exist but are
+# order-only prereqs (after `|`) so their mtime does NOT retrigger a rebuild
+# of a present libavformat.a. This matters because `git worktree add` bumps
+# every checked-out file's mtime to wall-clock-now; without the `|`, every
+# new worktree pointing OPERATOR_DEPS_CACHE_ROOT at a shared cache would
+# unnecessarily rerun `make install` (~35s of header copies) even though the
+# .a is already there. Trade-off: editing the build script or patches will
+# NOT auto-rebuild. To pick up such an edit you have to bypass the sentinel:
+#   - shared cache:  make clean-ffmpeg FORCE=1 && make build-ffmpeg
+#                    (warning: nukes the cache for EVERY worktree using it)
+#   - private cache: unset OPERATOR_DEPS_CACHE_ROOT first, or point it at a
+#                    throwaway dir, to keep the shared cache intact.
+$(FFMPEG_LIB): | $(FFMPEG_BUILD_SCRIPT) $(SPATIALMP4_PATCH_DEPS)
+	@if [ ! -f "$(SPATIALMP4_ROOT)/scripts/ffmpeg_8_1_1_read.patch" ] && [ "$(SPATIALMP4_ROOT)" = "$(abspath $(OPERATOR_DEPS_CACHE_ROOT)/src/SpatialMP4)" ]; then \
+		$(DEPS_SCRIPT) spatialmp4; \
+	fi
+	@if [ ! -f "$(SPATIALMP4_ROOT)/scripts/ffmpeg_8_1_1_read.patch" ] || [ ! -f "$(SPATIALMP4_ROOT)/scripts/ffmpeg_8_1_1_enc.patch" ]; then \
+		echo "[ffmpeg] SpatialMP4 patches not found. Searched:" >&2; \
+		for p in $(SPATIALMP4_CANDIDATES); do echo "  $$p" >&2; done; \
+		echo "Try: ../scripts/sync_deps.sh spatialmp4" >&2; \
+		echo "Override with: make build-ffmpeg SPATIALMP4_ROOT=/path/to/SpatialMP4" >&2; \
+		exit 1; \
+	fi
+	@if [ -z "$$ANDROID_NDK" ] && [ -z "$$ANDROID_NDK_HOME" ] && [ -z "$$ANDROID_NDK_ROOT" ]; then \
+		echo "[ffmpeg] ANDROID_NDK / ANDROID_NDK_HOME / ANDROID_NDK_ROOT must be set" >&2; \
+		exit 1; \
+	fi
+	@echo "[ffmpeg] building $(FFMPEG_VERSION) for $(ANDROID_ABI) (API $(ANDROID_API))"
+	@echo "[ffmpeg] FFMPEG_SOURCE = $(FFMPEG_SOURCE)"
+	@echo "[ffmpeg] SPATIALMP4_ROOT = $(SPATIALMP4_ROOT)"
+	SPATIALMP4_ROOT="$(SPATIALMP4_ROOT)" \
+	FFMPEG_VERSION="$(FFMPEG_VERSION)" \
+	FFMPEG_TAG="$(FFMPEG_TAG)" \
+	FFMPEG_SOURCE="$(FFMPEG_SOURCE)" \
+	FFMPEG_BUILD_DIR="$(FFMPEG_BUILD_DIR)" \
+	FFMPEG_INSTALL="$(FFMPEG_INSTALL)" \
+	ANDROID_ABI="$(ANDROID_ABI)" \
+	ANDROID_API="$(ANDROID_API)" \
+		$(FFMPEG_BUILD_SCRIPT)
+	@test -f "$@" || { echo "[ffmpeg] build script finished but $@ is missing" >&2; exit 1; }
+
+# Hose both the install tree and the script's per-ABI worktree/build dir.
+# The real FFmpeg source stays pinned under $(OPERATOR_DEPS_CACHE_ROOT)/src/ffmpeg;
+# all generated source worktrees, objects, and installed archives live in
+# $(OPERATOR_DEPS_CACHE_ROOT)/build/ffmpeg.
+#
+# DESTRUCTIVE WHEN CACHE IS SHARED. If OPERATOR_DEPS_CACHE_ROOT is set away
+# from its per-worktree default (../.deps), this target wipes a directory
+# that every other worktree using the same cache also depends on. Require an
+# explicit FORCE=1 in that mode so it's a deliberate act, not a hand slip.
+clean-ffmpeg:
+	@if [ "$(OPERATOR_DEPS_CACHE_ROOT)" != "../.deps" ] && [ "$(FORCE)" != "1" ]; then \
+		echo "[ffmpeg] REFUSING to clean a shared cache." >&2; \
+		echo "[ffmpeg]   OPERATOR_DEPS_CACHE_ROOT = $(OPERATOR_DEPS_CACHE_ROOT)" >&2; \
+		echo "[ffmpeg]   would rm -rf            $(FFMPEG_BUILD_DIR)/$(ANDROID_ABI)" >&2; \
+		echo "[ffmpeg] Every worktree pointing OPERATOR_DEPS_CACHE_ROOT at this path" >&2; \
+		echo "[ffmpeg] would then have to pay the full 5-15 min rebuild." >&2; \
+		echo "[ffmpeg] If that's what you want:  make clean-ffmpeg FORCE=1" >&2; \
+		exit 1; \
+	fi
+	@if git -C "$(FFMPEG_SOURCE)" rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+		git -C "$(FFMPEG_SOURCE)" worktree remove -f "$(FFMPEG_WORKTREE)" >/dev/null 2>&1 || true; \
+		git -C "$(FFMPEG_SOURCE)" worktree prune >/dev/null 2>&1 || true; \
+	fi
+	rm -rf $(FFMPEG_BUILD_DIR)/$(ANDROID_ABI) \
+	       android_plugin/scripts/build_ffmpeg_android
+
+ffmpeg-info:
+	@echo "FFMPEG_VERSION  = $(FFMPEG_VERSION)"
+	@echo "FFMPEG_TAG      = $(FFMPEG_TAG)"
+	@echo "FFMPEG_SOURCE   = $(FFMPEG_SOURCE)"
+	@echo "FFMPEG_BUILD_DIR= $(FFMPEG_BUILD_DIR)"
+	@echo "ANDROID_ABI     = $(ANDROID_ABI)"
+	@echo "ANDROID_API     = $(ANDROID_API)"
+	@echo "SPATIALMP4_ROOT = $(SPATIALMP4_ROOT)"
+	@echo "FFMPEG_INSTALL  = $(FFMPEG_INSTALL)"
+	@echo "FFMPEG_LIB      = $(FFMPEG_LIB)"
+	@echo "FFMPEG_WORKTREE = $(FFMPEG_WORKTREE)"
+	@if [ -f "$(FFMPEG_LIB)" ]; then \
+		echo "STATUS          = built ($$(du -h $(FFMPEG_LIB) | awk '{print $$1}'))"; \
+	else \
+		echo "STATUS          = not built — run \`make build-ffmpeg\`"; \
+	fi
