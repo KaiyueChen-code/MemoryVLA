@@ -6,7 +6,7 @@
 # 训练数据名称（用于 repo_id、asset_id、exp_name）
 DATASET_TRAIN_NAME: str = "0118_data_smool"
 # 原始数据任务名（数据采集管线：data/{task_name}/）
-DATASET_RAW_TASK_NAME: str = "sample_red_clean" #big, middle,small, wash, smash
+DATASET_RAW_TASK_NAME: str = "test2"
 # LeRobot 仓库命名空间（如 chaoyi）
 DATASET_REPO_NAMESPACE: str = "eric"
 
@@ -17,7 +17,6 @@ import difflib
 import logging
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
-
 import etils.epath as epath
 import flax.nnx as nnx
 from typing_extensions import override
@@ -571,7 +570,7 @@ class TrainConfig:
 # Data collection + conversion (replaces Data_collection/config/VB_task_config.yaml)
 # ============================================================================
 # Global prompt / language instruction used during data conversion.
-DATA_CONVERT_PROMPT: list[str] = ["Pick up the red test tube and use the test tube brush to clean it."]
+DATA_CONVERT_PROMPT: list[str] = ["If the grasp or brush alignment is off, recover and complete the task: pick up the green test tube and use the test tube brush to clean it."]
 
 # policy/src/openpi/training/config.py → parents[4] = VB-VLA repo root
 _VB_REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
@@ -586,6 +585,7 @@ class DataConvertConfig:
     Used by:
       - run_data_collection_pipeline_le.py (post-processing steps)
       - vitamin_b_data_collection_pipeline/00_get_data.py (raw recording; via OmegaConf bridge)
+      - policy/scripts/convert_raw_to_lerobot_smooth.py (defaults 与 CLI 均对齐本 dataclass)
     Edit `DATA_CONVERT_CONFIG` below instead of VB_task_config.yaml.
     """
 
@@ -611,8 +611,8 @@ class DataConvertConfig:
     brightness: int = 0
     gain: int = 80
     gamma: int = 80
-    camera_path_left_hand: str = "/dev/video4"
-    camera_path_right_hand: str = "/dev/video2"
+    camera_path_left_hand: str = "/dev/cam_left"
+    camera_path_right_hand: str = "/dev/cam_right"
 
     # ---- Image processing (01_crop_img.py) ----
     visual_out_res: tuple = (224, 224)
@@ -651,6 +651,10 @@ class DataConvertConfig:
     use_tactile_img: bool = True
 
     # ---- Conversion (convert_raw_to_lerobot_smooth.py) ----
+    # 本地 LeRobot 根目录（写入前会 export 为 HF_LEROBOT_HOME）。
+    # 末级目录不是 huggingface 的「lerobot」时，默认 repo_id 仅为 task_name（数据集在 hf_lerobot_home/task_name）。
+    # 末级为「lerobot」时，默认 repo_id 为 chaoyi/{task_name}。
+    hf_lerobot_home: str | None = None
     output_repo_id: str | None = None
     fps: int = 30
     language_instruction: list = dataclasses.field(
@@ -664,12 +668,16 @@ class DataConvertConfig:
     state_dim: int | None = None
     action_dim: int | None = None
     # LeRobot image writers (default: 10 threads + 5 processes;分段转换可降低 OOM)。
-    image_writer_threads: int = 2
-    image_writer_processes: int = 1
+    image_writer_threads: int = 10
+    image_writer_processes: int = 5
+    # LeRobot 临时帧写盘：1–100 为 JPEG quality（显著小于 PNG）；0 表示沿用库默认 PNG。
+    lerobot_jpeg_quality: int = 94
+    # LeRobot 转换：每段 episode 数、是否删除已有输出目录（~/.cache/huggingface/lerobot/...）。
+    lerobot_chunk_size: int = 30
+    lerobot_overwrite: bool = False
     # Slice dataset_plan for chunked conversion (new process per chunk avoids RAM growth in old LeRobot).
     episode_begin: int = 0
     episode_end: int | None = None
-    chunk_size: int = 30
 
 
 def data_convert_config_to_recorder_omegaconf(cfg: DataConvertConfig):
@@ -728,8 +736,8 @@ DATA_CONVERT_CONFIG = DataConvertConfig(
     brightness=0,
     gain=40,
     gamma=50,
-    camera_path_left_hand="/dev/video2",
-    camera_path_right_hand="/dev/video4",
+    camera_path_left_hand="/dev/cam_left",
+    camera_path_right_hand="/dev/cam_right",
     visual_out_res=(224, 224),
     tactile_out_res=(224, 224),
     use_mask=False,
@@ -756,9 +764,10 @@ DATA_CONVERT_CONFIG = DataConvertConfig(
     visual_cam_latency=0.101,
     pose_latency=0.002,
     use_tactile_img=True,
+    hf_lerobot_home="/home/ckyljl/.cache/huggingface/lerobot/eric",
     output_repo_id=None,
     fps=30,
-    language_instruction=list(DATA_CONVERT_PROMPT),  # 语言指令
+    language_instruction=list(DATA_CONVERT_PROMPT),
     single_arm=False,
     smooth_sigma=1.0,
     no_state=False,
@@ -766,11 +775,13 @@ DATA_CONVERT_CONFIG = DataConvertConfig(
     tag_scale=1.3,
     state_dim=20,
     action_dim=20,
-    image_writer_threads=6,    # 分段转换可降低 OOM
-    image_writer_processes=3,  # 分段转换可降低 OOM
+    image_writer_threads=6,
+    image_writer_processes=3,
+    lerobot_jpeg_quality=94,
+    lerobot_chunk_size=50,
+    lerobot_overwrite=False,
     episode_begin=0,
     episode_end=None,
-    chunk_size=30, # 分段转换可降低 OOM
 )
 
 

@@ -6,9 +6,11 @@
 有 GUI 时：按 Q 退出。
 无 GUI（opencv-python-headless 等）：自动将左右拼接图写入 --output 指定路径，
   用系统图片查看器打开该文件可刷新查看；Ctrl+C 退出。
+仅测单手：python preview_cameras.py --single --hand right
 """
 import argparse
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -28,6 +30,12 @@ PREVIEW_TASK_TYPE: str = "bimanual"  # single or bimanual
 PREVIEW_SINGLE_HAND_SIDE: str = "left"  # left or right，仅 single 时有效
 
 DEFAULT_CAMERA_PATHS: Dict[str, str] = {
+    "left_hand": "/dev/cam_left",
+    "right_hand": "/dev/cam_right",
+}
+
+# 兼容尚未配置 udev 软链接的场景：稳定路径不存在时回退到旧 video 节点。
+LEGACY_CAMERA_PATHS: Dict[str, str] = {
     "left_hand": "/dev/video2",
     "right_hand": "/dev/video4",
 }
@@ -129,7 +137,13 @@ class CameraPreview:
         headless_output: Path = Path("/tmp/vb_camera_preview.jpg"),
         headless_interval: float = 0.15,
         headless_max_width: int = 2400,
+        task_type: Optional[str] = None,
+        single_hand_side: Optional[str] = None,
     ):
+        self._preview_task_type = task_type if task_type is not None else PREVIEW_TASK_TYPE
+        self._preview_single_side = (
+            single_hand_side if single_hand_side is not None else PREVIEW_SINGLE_HAND_SIDE
+        )
         self.cameras: Dict[str, CameraConfig] = self._load_cameras()
         self.camera_instances: Dict[str, V4L2Camera] = {}
         self.running = True
@@ -141,11 +155,17 @@ class CameraPreview:
         self.headless_interval = max(0.05, headless_interval)
         self.headless_max_width = headless_max_width
         self._last_headless_save = 0.0
+        self._reader_threads: list[threading.Thread] = []
+        self._stop_readers = threading.Event()
+        self._latest_lock = threading.Lock()
+        self._latest_frames: Dict[str, np.ndarray] = {}
+        self._fps_lock = threading.Lock()
+        self._fps_tick: Dict[str, int] = {}
 
     def _load_cameras(self) -> Dict[str, CameraConfig]:
         """从本模块默认常量加载相机配置"""
-        task_type = PREVIEW_TASK_TYPE
-        single_side = PREVIEW_SINGLE_HAND_SIDE
+        task_type = self._preview_task_type
+        single_side = self._preview_single_side
         paths_cfg = DEFAULT_CAMERA_PATHS
         settings = dict(DEFAULT_RECORDER_CAMERA)
 
@@ -156,8 +176,14 @@ class CameraPreview:
 
         cameras = {}
         for name, path in paths.items():
+            fallback = LEGACY_CAMERA_PATHS.get(name)
+            resolved_path = path
+            if not Path(path).exists() and fallback and Path(fallback).exists():
+                print(f"[CONFIG] {name}: {path} 不存在，回退到 {fallback}")
+                resolved_path = fallback
             cameras[name] = CameraConfig(name=name, path=path, **settings)
-            print(f"[CONFIG] {name}: {path} ({settings['width']}x{settings['height']})")
+            cameras[name].path = resolved_path
+            print(f"[CONFIG] {name}: {resolved_path} ({settings['width']}x{settings['height']})")
 
         return cameras
 
@@ -200,6 +226,21 @@ class CameraPreview:
             return False
         return True
 
+    def _reader_loop(self, name: str, camera: V4L2Camera) -> None:
+        """每路相机独立线程读帧，避免双目时一路解码阻塞导致另一路 V4L2 缓冲溢出、select 永久超时。"""
+        fails = 0
+        while not self._stop_readers.is_set():
+            ret, frame = camera.read()
+            if ret and frame is not None:
+                fails = 0
+                with self._latest_lock:
+                    self._latest_frames[name] = frame
+                with self._fps_lock:
+                    self._fps_tick[name] = self._fps_tick.get(name, 0) + 1
+            else:
+                fails += 1
+                time.sleep(0.02 if fails > 50 else 0.002)
+
     def run(self):
         """主循环：实时显示图像"""
         print("\n" + "=" * 50)
@@ -226,25 +267,52 @@ class CameraPreview:
         fps_timers = {name: time.time() for name in self.camera_instances}
         fps_values = {name: 0.0 for name in self.camera_instances}
         key_order = list(self.camera_instances.keys())
+        use_reader_threads = len(self.camera_instances) > 1
+        if use_reader_threads:
+            print(
+                "[INFO] 双目模式：每路相机使用独立读线程，避免高分辨率 MJPEG 顺序读饿死第二路。\n"
+            )
+            self._stop_readers.clear()
+            self._latest_frames.clear()
+            with self._fps_lock:
+                self._fps_tick = {name: 0 for name in self.camera_instances}
+            for name, camera in self.camera_instances.items():
+                t = threading.Thread(
+                    target=self._reader_loop,
+                    args=(name, camera),
+                    name=f"vb_cam_reader_{name}",
+                    daemon=True,
+                )
+                t.start()
+                self._reader_threads.append(t)
 
         try:
             while self.running:
-                frames = {}
-                
-                # 读取所有相机帧
-                for name, camera in self.camera_instances.items():
-                    ret, frame = camera.read()
-                    if ret and frame is not None:
-                        frames[name] = frame
-                        
-                        # 计算FPS
-                        fps_counters[name] += 1
-                        now = time.time()
+                frames: Dict[str, np.ndarray] = {}
+                if use_reader_threads:
+                    with self._latest_lock:
+                        frames = {k: v.copy() for k, v in self._latest_frames.items()}
+                    now = time.time()
+                    for name in self.camera_instances:
                         elapsed = now - fps_timers[name]
                         if elapsed >= 1.0:
-                            fps_values[name] = fps_counters[name] / elapsed
-                            fps_counters[name] = 0
+                            with self._fps_lock:
+                                tick = self._fps_tick.get(name, 0)
+                                self._fps_tick[name] = 0
+                            fps_values[name] = tick / elapsed if elapsed > 0 else 0.0
                             fps_timers[name] = now
+                else:
+                    for name, camera in self.camera_instances.items():
+                        ret, frame = camera.read()
+                        if ret and frame is not None:
+                            frames[name] = frame
+                            fps_counters[name] += 1
+                            now = time.time()
+                            elapsed = now - fps_timers[name]
+                            if elapsed >= 1.0:
+                                fps_values[name] = fps_counters[name] / elapsed
+                                fps_counters[name] = 0
+                                fps_timers[name] = now
 
                 if self.use_gui:
                     # 显示图像
@@ -320,6 +388,11 @@ class CameraPreview:
 
     def cleanup(self):
         """清理资源"""
+        self._stop_readers.set()
+        for t in self._reader_threads:
+            t.join(timeout=5.0)
+        self._reader_threads.clear()
+
         for name, camera in self.camera_instances.items():
             try:
                 camera.release()
@@ -360,6 +433,17 @@ def main():
         default=0.15,
         help="无窗口模式下写文件的间隔（秒）",
     )
+    parser.add_argument(
+        "--single",
+        action="store_true",
+        help="只打开一只手相机（与 --hand 配合；默认仍读文件里的 PREVIEW_TASK_TYPE）",
+    )
+    parser.add_argument(
+        "--hand",
+        choices=("left", "right"),
+        default="left",
+        help="与 --single 联用：预览左手或右手相机（默认 left）",
+    )
     args = parser.parse_args()
 
     if args.headless and args.gui:
@@ -379,6 +463,8 @@ def main():
             use_gui=use_gui,
             headless_output=Path(args.output),
             headless_interval=args.headless_interval,
+            task_type="single" if args.single else None,
+            single_hand_side=args.hand if args.single else None,
         )
         preview.run()
     except Exception as e:
@@ -389,4 +475,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

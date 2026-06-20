@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import select
+import subprocess
 import sys
 import threading
 import time
@@ -21,8 +22,84 @@ from omegaconf import OmegaConf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "policy" / "src"))
 
 from utils.camera_device import V4L2Camera
+from openpi.training.config import DATA_CONVERT_CONFIG, data_convert_config_to_recorder_omegaconf
+
+
+QUEST_EGO_ROOT = "/sdcard/DCIM/SpatialMP4"
+QUEST_EGO_FALLBACK_ROOTS = (
+    "/sdcard/DCIM/SpatialMP4",
+    "/sdcard/Movies/SpatialMP4",
+)
+QUEST_POSE_PORT = 7777
+QUEST_CONTROL_PORT = 50010
+QUEST_APP_COMPONENT = "com.lovemoon.operator/com.godot.game.GodotApp"
+QUEST_EGO_MODE_EXTRA = "operator.mode=ego"
+
+
+def _is_finite_number(value) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return number == number and number not in (float("inf"), float("-inf"))
+
+
+def _pose_block_is_valid(block) -> bool:
+    if not isinstance(block, dict):
+        return False
+    position = block.get("position")
+    rotation = block.get("rotation")
+    if not isinstance(position, dict) or not isinstance(rotation, dict):
+        return False
+    for key in ("x", "y", "z"):
+        if not _is_finite_number(position.get(key)):
+            return False
+    for key in ("w", "x", "y", "z"):
+        if not _is_finite_number(rotation.get(key)):
+            return False
+    return True
+
+
+def setup_quest_adb_forwards(adb_command: str = "adb") -> bool:
+    """Forward Quest legacy bridge ports to localhost (required before pose/control TCP)."""
+    ok = True
+    for local_port, remote_port in (
+        (QUEST_POSE_PORT, QUEST_POSE_PORT),
+        (QUEST_CONTROL_PORT, QUEST_CONTROL_PORT),
+    ):
+        try:
+            result = subprocess.run(
+                [adb_command, "forward", f"tcp:{local_port}", f"tcp:{remote_port}"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                ok = False
+                err = (result.stderr or result.stdout or "").strip()
+                print(f"[ADB][WARN] forward tcp:{local_port} failed: {err}")
+            else:
+                print(f"[ADB] forward tcp:{local_port} tcp:{remote_port}")
+        except FileNotFoundError:
+            print(f"[ADB][ERROR] adb not found: {adb_command}")
+            return False
+    return ok
+
+
+def print_quest_pose_checklist(adb_command: str = "adb"):
+    print("\n[QUEST] Pose bridge checklist:")
+    print(f"  1. Launch ego mode on Quest:")
+    print(
+        f"     {adb_command} shell am start -n {QUEST_APP_COMPONENT} "
+        f"--es {QUEST_EGO_MODE_EXTRA}"
+    )
+    print(f"  2. Port forward (auto-run at startup, or manually):")
+    print(f"     {adb_command} forward tcp:{QUEST_POSE_PORT} tcp:{QUEST_POSE_PORT}")
+    print(f"     {adb_command} forward tcp:{QUEST_CONTROL_PORT} tcp:{QUEST_CONTROL_PORT}")
+    print("  3. Hold BOTH Quest controllers — untracked controllers mirror head pose.\n")
 
 
 class StatusBoard:
@@ -84,7 +161,7 @@ class StatusBoard:
         sys.stdout.write("\n".join(combined) + "\n")
         sys.stdout.flush()
 
-
+ 
 class BatchSaver:
     """Batch writer for Quest pose data."""
 
@@ -136,12 +213,14 @@ class BatchSaver:
 
 
 class ControlClient:
-    """Lightweight TCP client to notify Quest of demo start/stop."""
+    """Lightweight TCP client to notify Quest of demo start/stop and FPS updates."""
 
     def __init__(self, host: str, port: int):
         self.host = host
         self.port = port
         self.sock: Optional[socket.socket] = None
+        self.last_fps_send_time = 0.0
+        self.fps_send_interval = 0.5  # Send FPS every 0.5 seconds
 
     def _ensure_connected(self) -> bool:
         if self.sock:
@@ -155,12 +234,14 @@ class ControlClient:
             self.sock = None
             return False
 
-    def send(self, demo_id: int, action: str):
+    def send_demo_control(self, demo_id: int, action: str):
+        """Send demo start/stop control message."""
         if action not in ("start", "stop"):
             return
         if not self._ensure_connected():
             return
         payload = {
+            "type": "demo_control",
             "demo_id": demo_id,
             "action": action,
             "timestamp": time.time(),
@@ -177,12 +258,199 @@ class ControlClient:
                 finally:
                     self.sock = None
 
+    def send_fps_update(self, camera_fps: Dict[str, float], pose_fps: float):
+        """Send FPS update message (throttled)."""
+        now = time.time()
+        if now - self.last_fps_send_time < self.fps_send_interval:
+            return  # Throttle FPS updates
+        
+        if not self._ensure_connected():
+            return
+        
+        payload = {
+            "type": "fps_update",
+            "camera_fps": camera_fps,
+            "pose_fps": pose_fps,
+            "timestamp": now,
+        }
+        try:
+            msg = json.dumps(payload) + "\n"
+            self.sock.sendall(msg.encode("utf-8"))
+            self.last_fps_send_time = now
+        except Exception as e:
+            # Silently fail for FPS updates to avoid spam
+            if self.sock:
+                try:
+                    self.sock.close()
+                finally:
+                    self.sock = None
+
     def close(self):
         if self.sock:
             try:
                 self.sock.close()
             finally:
                 self.sock = None
+
+
+class QuestEgoPuller:
+    """Pull finalized Quest ego recordings into the matching PC demo folder."""
+
+    def __init__(
+        self,
+        adb_command: str = "adb",
+        device_root: str = QUEST_EGO_ROOT,
+        wait_timeout_s: float = 120.0,
+    ):
+        self.adb_command = adb_command
+        roots = [device_root, *QUEST_EGO_FALLBACK_ROOTS]
+        self.device_roots = tuple(dict.fromkeys(root.rstrip("/") for root in roots if root))
+        self.wait_timeout_s = wait_timeout_s
+        self.latest_before_demo: Optional[str] = None
+
+    @staticmethod
+    def _is_finalized_device_mp4(path: str) -> bool:
+        """Quest writes in-progress bytes to `<session>.partial.mp4`; only pull finalized files."""
+        normalized = path.strip().replace("\r", "")
+        if not normalized.endswith(".mp4"):
+            return False
+        return not normalized.endswith(".partial.mp4")
+
+    def prepare_for_demo(self):
+        self.latest_before_demo = self._latest_device_mp4()
+        if self.latest_before_demo:
+            print(f"[EGO] Latest Quest ego MP4 before demo: {self.latest_before_demo}")
+
+    def pull_latest_for_demo(self, demo_dir: Optional[Path]) -> Optional[Path]:
+        if demo_dir is None:
+            return None
+        target_dir = Path(demo_dir) / "ego_data"
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        latest = self._wait_for_new_mp4()
+        if not latest:
+            roots = ", ".join(self.device_roots)
+            print(f"[EGO][WARN] No finalized Quest ego MP4 found to pull (checked: {roots})")
+            print(f"[EGO][WARN] Latest before demo: {self.latest_before_demo}")
+            print(f"[EGO][WARN] Latest finalized after wait: {self._latest_device_mp4()}")
+            partial = self._latest_partial_device_mp4()
+            if partial:
+                print(f"[EGO][WARN] In-progress partial still on device: {partial}")
+            recent = self._recent_device_mp4s()
+            if recent:
+                print("[EGO][WARN] Recent Quest ego MP4s:\n" + "\n".join(recent[:5]))
+            return None
+
+        local_mp4 = target_dir / Path(latest).name
+        if not self._adb_pull(latest, local_mp4):
+            return None
+        if not self._local_mp4_is_playable(local_mp4):
+            print(
+                f"[EGO][ERROR] Pulled MP4 is not finalized/playable: {local_mp4.name}. "
+                "Quest may still be muxing; retry after stop completes."
+            )
+            return None
+
+        session_id = local_mp4.stem
+        device_root = latest.rsplit("/", 1)[0]
+        device_session_dir = f"{device_root}/{session_id}"
+        local_session_dir = target_dir / session_id
+        self._adb_pull(device_session_dir, local_session_dir, warn_only=True)
+
+        print(f"[EGO] Pulled Quest ego data to {target_dir}")
+        return local_mp4
+
+    def _wait_for_new_mp4(self) -> Optional[str]:
+        deadline = time.time() + self.wait_timeout_s
+        latest = None
+        while time.time() < deadline:
+            latest = self._latest_device_mp4()
+            if latest and latest != self.latest_before_demo:
+                return latest
+            time.sleep(0.5)
+        return latest if latest and latest != self.latest_before_demo else None
+
+    def _list_device_mp4_paths(self, limit: int = 20) -> list[str]:
+        globs = " ".join(f"{root}/*.mp4" for root in self.device_roots)
+        command = f"ls -t {globs} 2>/dev/null | head -n {limit}"
+        result = self._run_adb(["shell", command], timeout=8)
+        if result is None:
+            return []
+        # Android `ls` returns non-zero if any glob is missing, even when
+        # another glob produced valid stdout. Prefer the stdout paths.
+        return [
+            line.strip().replace("\r", "")
+            for line in result.stdout.splitlines()
+            if line.strip()
+        ]
+
+    def _latest_device_mp4(self) -> Optional[str]:
+        for path in self._list_device_mp4_paths():
+            if self._is_finalized_device_mp4(path):
+                return path
+        return None
+
+    def _latest_partial_device_mp4(self) -> Optional[str]:
+        for path in self._list_device_mp4_paths():
+            if path.endswith(".partial.mp4"):
+                return path
+        return None
+
+    def _recent_device_mp4s(self):
+        globs = " ".join(f"{root}/*.mp4" for root in self.device_roots)
+        command = f"ls -lt {globs} 2>/dev/null | head -n 8"
+        result = self._run_adb(["shell", command], timeout=8)
+        if result is None:
+            return []
+        lines = [line.replace("\r", "") for line in result.stdout.splitlines() if line.strip()]
+        recent = []
+        for line in lines:
+            parts = line.split()
+            if not parts:
+                continue
+            path = parts[-1]
+            kind = "final" if self._is_finalized_device_mp4(path) else "partial"
+            recent.append(f"{line} [{kind}]")
+        return recent
+
+    @staticmethod
+    def _local_mp4_is_playable(path: Path) -> bool:
+        if not path.is_file() or path.stat().st_size < 1024:
+            return False
+        try:
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if result.returncode != 0:
+                return False
+            return bool(result.stdout.strip())
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            # ffprobe unavailable — fall back to rejecting obvious partial names.
+            return not path.name.endswith(".partial.mp4")
+
+    def _adb_pull(self, device_path: str, local_path: Path, warn_only: bool = False) -> bool:
+        result = self._run_adb(["pull", device_path, str(local_path)], timeout=120)
+        if result is not None and result.returncode == 0:
+            return True
+        message = result.stderr.strip() if result else "adb pull timed out"
+        prefix = "[EGO][WARN]" if warn_only else "[EGO][ERROR]"
+        print(f"{prefix} Failed to pull {device_path}: {message}")
+        return warn_only
+
+    def _run_adb(self, args, timeout: float):
+        try:
+            return subprocess.run(
+                [self.adb_command, *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+            print(f"[EGO][WARN] adb command failed: {exc}")
+            return None
 
 
 class QuestPoseReceiver(threading.Thread):
@@ -258,9 +526,14 @@ class QuestPoseReceiver(threading.Thread):
     def parse_pose_data(self, json_str):
         try:
             data = json.loads(json_str.strip())
-            if all(k in data for k in ["head_pose", "left_wrist", "right_wrist", "timestamp"]):
-                return data
-            return None
+            required = ("head_pose", "left_wrist", "right_wrist", "timestamp")
+            if not all(k in data for k in required):
+                return None
+            if not all(_pose_block_is_valid(data[k]) for k in ("head_pose", "left_wrist", "right_wrist")):
+                return None
+            if not _is_finite_number(data.get("timestamp")):
+                return None
+            return data
         except Exception:
             return None
 
@@ -284,51 +557,60 @@ class QuestPoseReceiver(threading.Thread):
             else:
                 print(f"\r[POSE] FPS: {window_fps:.1f}Hz | Packets: {self.pose_count}", end="", flush=True)
 
-    def run(self):
-        if not self.connect():
-            return
-
+    def _receive_loop(self) -> None:
         import socket
 
-        print("[POSE] Receiving Quest data (Ctrl+C handled by main)...")
-        # Always record pose as soon as connected (matches original standalone behavior)
+        while not self.stop_event.is_set():
+            try:
+                data = self.socket.recv(1024).decode("utf-8")
+                if not data:
+                    print("\n[POSE] Quest closed pose stream, will retry...")
+                    break
+
+                self.buffer += data
+                if len(self.buffer) > self.buffer_max_size:
+                    print(f"\n[POSE][WARN] Buffer too large ({len(self.buffer)} bytes), clearing...")
+                    self.buffer = ""
+                    continue
+
+                while "\n" in self.buffer:
+                    line, self.buffer = self.buffer.split("\n", 1)
+                    if not line.strip():
+                        continue
+
+                    receive_ts = time.time()
+                    pose_data = self.parse_pose_data(line)
+                    if pose_data:
+                        self._update_fps_display()
+                        with self.lock:
+                            if self.recording and self.saver:
+                                self.saver.add(pose_data, receive_ts)
+
+            except socket.timeout:
+                continue
+            except UnicodeDecodeError:
+                continue
+            except (ConnectionResetError, BrokenPipeError):
+                print("\n[POSE] Connection lost, will retry...")
+                break
+
+    def run(self):
+        import socket
+
+        print("[POSE] Waiting for Quest pose stream (Ctrl+C handled by main)...")
         self.start_recording()
         try:
             while not self.stop_event.is_set():
-                try:
-                    data = self.socket.recv(1024).decode("utf-8")
-                    if not data:
-                        print("\n[POSE] No more data, closing...")
-                        break
-
-                    self.buffer += data
-                    if len(self.buffer) > self.buffer_max_size:
-                        print(f"\n[POSE][WARN] Buffer too large ({len(self.buffer)} bytes), clearing...")
-                        self.buffer = ""
-                        continue
-
-                    while "\n" in self.buffer:
-                        line, self.buffer = self.buffer.split("\n", 1)
-                        if not line.strip():
-                            continue
-
-                        receive_ts = time.time()
-                        pose_data = self.parse_pose_data(line)
-                        if pose_data:
-                            self._update_fps_display()
-                            with self.lock:
-                                if self.recording and self.saver:
-                                    self.saver.add(pose_data, receive_ts)
-
-                except socket.timeout:
+                if not self.connect():
+                    time.sleep(2.0)
                     continue
-                except UnicodeDecodeError:
-                    continue
-                except (ConnectionResetError, BrokenPipeError):
-                    print("\n[POSE] Connection lost")
-                    break
+                print("[POSE] Connected — receiving Quest head/controller trajectories")
+                self._receive_loop()
+                self.disconnect()
+                if not self.stop_event.is_set():
+                    time.sleep(1.0)
         finally:
-            print("\n[POSE] Closing connection...")
+            print("\n[POSE] Closing pose receiver...")
             self.disconnect()
             with self.lock:
                 if self.saver:
@@ -406,6 +688,8 @@ class RecordingSession:
             stats = {}
 
             for cam_name, count in self.frame_counts.items():
+                if pd is None:
+                    raise RuntimeError("pandas is required to write local camera timestamp CSVs")
                 df = pd.DataFrame(self.timestamps[cam_name])
                 csv_path = os.path.join(demo_dir, f"{cam_name}_timestamps.csv")
                 df.to_csv(csv_path, index=False)
@@ -532,6 +816,7 @@ class DataRecorder:
     def _init_fps_monitoring(self):
         self.fps_counters = {name: 0 for name in self.cameras}
         self.fps_timers = {name: time.time() for name in self.cameras}
+        self.last_fps = {name: 0.0 for name in self.cameras}  # Store last calculated FPS
 
     def start_workers(self):
         for name, config in self.cameras.items():
@@ -574,12 +859,26 @@ class DataRecorder:
 
     def process_frames(self):
         frames_processed = 0
+        temp_frame = {}
         for name, worker in self.workers.items():
             frame_data = worker.get_frame()
             if frame_data:
                 frame, ram_time = frame_data
+        #         temp_frame[name] = {}
+        #         temp_frame[name]["frame"] = frame
+        #         temp_frame[name]["ram_time"] = ram_time
+        #         time.sleep(0.00001)
 
+        # all_read = True
+        # for name, worker in self.workers.items():
+        #     if name not in temp_frame.keys():
+        #         all_read = False
+        #         return
+
+        # for name, worker in self.workers.items():
                 if self.session.recording and self.current_demo_dir:
+                    # pass
+                    # self.session.save_frame(self.current_demo_dir, name, temp_frame[name]["frame"], temp_frame[name]["ram_time"])
                     self.session.save_frame(self.current_demo_dir, name, frame, ram_time)
 
                 self.fps_counters[name] += 1
@@ -587,6 +886,7 @@ class DataRecorder:
                 elapsed = now - self.fps_timers[name]
                 if elapsed >= 1.0:
                     fps = self.fps_counters[name] / elapsed
+                    self.last_fps[name] = fps  # Store the calculated FPS
                     if self.session.recording:
                         total = self.session.frame_counts.get(name, 0)
                     else:
@@ -618,12 +918,29 @@ class DataRecorder:
 class CombinedRunner:
     """Combines image capture and pose capture with unified start/stop."""
 
-    def __init__(self, config: OmegaConf, enable_pose: bool = True):
+    def __init__(
+        self,
+        config: OmegaConf,
+        enable_pose: bool = True,
+        enable_ego_pull: bool = True,
+        adb_command: str = "adb",
+        ego_wait_timeout_s: float = 120.0,
+        auto_adb_forward: bool = True,
+    ):
         self.config = config
         self.status_board = StatusBoard()
         self.status_board.set_demo_status("Idle")
         self.image_recorder = DataRecorder(config, status_board=self.status_board)
         self.enable_pose = enable_pose
+        self.adb_command = adb_command
+        self.ego_puller = (
+            QuestEgoPuller(adb_command=adb_command, wait_timeout_s=ego_wait_timeout_s)
+            if enable_ego_pull
+            else None
+        )
+        if auto_adb_forward and enable_pose:
+            setup_quest_adb_forwards(adb_command)
+            print_quest_pose_checklist(adb_command)
         output_root = Path(config.recorder.output) / config.task.name
         self.pose_receiver = (
             QuestPoseReceiver(
@@ -681,14 +998,40 @@ class CombinedRunner:
 
     def start_recording(self):
         self.image_recorder.start_recording()
+        if self.ego_puller:
+            self.ego_puller.prepare_for_demo()
         if self.control_client:
-            self.control_client.send(self.image_recorder.demo_count, "start")
+            self.control_client.send_demo_control(self.image_recorder.demo_count, "start")
 
     def stop_recording(self):
-        stats = self.image_recorder.stop_recording()
+        demo_dir = Path(self.image_recorder.current_demo_dir) if self.image_recorder.current_demo_dir else None
+        # Tell Quest to stop/finalize first so muxing can run while PC cameras flush.
         if self.control_client:
-            self.control_client.send(self.image_recorder.demo_count, "stop")
+            self.control_client.send_demo_control(self.image_recorder.demo_count, "stop")
+        stats = self.image_recorder.stop_recording()
+        if self.ego_puller:
+            self.ego_puller.pull_latest_for_demo(demo_dir)
         return stats
+    
+    def _send_fps_updates(self):
+        """Collect and send FPS updates to Quest."""
+        if not self.control_client:
+            return
+        
+        # Collect camera FPS (use last calculated FPS values)
+        camera_fps = {}
+        for name in self.image_recorder.cameras:
+            fps = self.image_recorder.last_fps.get(name, 0.0)
+            camera_fps[name] = round(fps, 1)
+        
+        # Collect pose FPS
+        pose_fps = 0.0
+        if self.enable_pose and self.pose_receiver:
+            if len(self.pose_receiver.window) >= 2:
+                dur = self.pose_receiver.window[-1] - self.pose_receiver.window[0]
+                pose_fps = round((len(self.pose_receiver.window) - 1) / dur if dur > 0 else 0, 1)
+        
+        self.control_client.send_fps_update(camera_fps, pose_fps)
 
     def run(self):
         print("\n" + "=" * 60)
@@ -705,6 +1048,7 @@ class CombinedRunner:
         try:
             while not self.should_exit:
                 self.image_recorder.process_frames()
+                self._send_fps_updates()  # Send FPS updates to Quest
                 if not self._handle_input():
                     break
         except KeyboardInterrupt:
@@ -725,24 +1069,46 @@ class CombinedRunner:
 
 def main():
     parser = argparse.ArgumentParser(description="Combined image + pose recorder")
-    parser.add_argument("--cfg", type=str, required=True, help="Config file path")
     parser.add_argument("--no-pose", action="store_true", help="Disable pose capture")
-    parser.add_argument("--control-host", type=str, default="localhost", help="Quest control host (default: localhost)")
-    parser.add_argument("--control-port", type=int, default=50010, help="Quest control port (default: 50010)")
+    parser.add_argument("--no-ego-pull", action="store_true", help="Do not adb-pull Quest ego MP4s after each demo")
+    parser.add_argument("--left-camera", type=str, default=None, help="Override left-hand V4L2 device path")
+    parser.add_argument("--right-camera", type=str, default=None, help="Override right-hand V4L2 device path")
+    parser.add_argument("--adb-command", type=str, default="adb", help="adb executable to use for ego data pull")
+    parser.add_argument("--ego-wait-timeout", type=float, default=120.0, help="Seconds to wait for Quest MP4 finalization")
+    parser.add_argument(
+        "--no-adb-forward",
+        action="store_true",
+        help="Do not auto-run adb forward for Quest pose/control ports",
+    )
+    parser.add_argument("--control-host", type=str, default=None, help="Override control host")
+    parser.add_argument("--control-port", type=int, default=None, help="Override control port")
     args = parser.parse_args()
 
     try:
-        config = OmegaConf.load(args.cfg)
+        config = data_convert_config_to_recorder_omegaconf(DATA_CONVERT_CONFIG)
 
         # allow CLI override for control channel
-        config.recorder.control_host = args.control_host
-        config.recorder.control_port = args.control_port
+        if args.control_host is not None:
+            config.recorder.control_host = args.control_host
+        if args.control_port is not None:
+            config.recorder.control_port = args.control_port
+        if args.left_camera is not None:
+            config.recorder.camera_paths.left_hand = args.left_camera
+        if args.right_camera is not None:
+            config.recorder.camera_paths.right_hand = args.right_camera
 
         task_dir = os.path.join(config.recorder.output, config.task.name)
         os.makedirs(os.path.join(task_dir, "demos"), exist_ok=True)
         os.makedirs(os.path.join(task_dir, "all_trajectory"), exist_ok=True)
 
-        runner = CombinedRunner(config, enable_pose=not args.no_pose)
+        runner = CombinedRunner(
+            config,
+            enable_pose=not args.no_pose,
+            enable_ego_pull=not args.no_ego_pull,
+            adb_command=args.adb_command,
+            ego_wait_timeout_s=args.ego_wait_timeout,
+            auto_adb_forward=not args.no_adb_forward,
+        )
         runner.run()
 
     except Exception as e:

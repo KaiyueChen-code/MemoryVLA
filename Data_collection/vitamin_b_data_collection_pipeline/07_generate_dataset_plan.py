@@ -5,6 +5,7 @@ import argparse
 import pickle
 import json
 import csv
+import re
 from pathlib import Path
 from datetime import datetime
 from multiprocessing import Pool, cpu_count
@@ -19,6 +20,44 @@ DATA_DIR = PROJECT_ROOT / "data"
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from utils.pose_util import mat_to_pose
+
+# Truncated quest pose dumps often end mid-key; last full frame ends with timestamp_readable + "  },".
+_TIMESTAMP_READABLE_FRAME_END = re.compile(
+    r'    "timestamp_readable"\s*:\s*"[^"]*"\s*\n\s*\},',
+    re.MULTILINE,
+)
+
+
+def _load_quest_pose_json_array(json_path: Path) -> list:
+    """Load ``quest_poses_*.json`` (top-level JSON array). Salvage tail truncated mid-object."""
+    text = json_path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        matches = list(_TIMESTAMP_READABLE_FRAME_END.finditer(text))
+        if not matches:
+            raise ValueError(
+                f"Failed to parse JSON file {json_path}: {e}. "
+                "If the file is truncated, it has no recoverable "
+                '"timestamp_readable" ... }, blocks; restore from backup or re-export poses.'
+            ) from e
+        truncated = text[: matches[-1].end()].rstrip()
+        if truncated.endswith(","):
+            truncated = truncated[:-1].rstrip()
+        try:
+            data = json.loads(truncated + "\n]")
+        except json.JSONDecodeError as e2:
+            raise ValueError(
+                f"Failed to parse JSON file {json_path} (salvage failed): {e2}. Original: {e}"
+            ) from e2
+        print(
+            f"  [WARN] {json_path.name}: corrupt/truncated JSON — "
+            f"using {len(data)} recovered pose rows (tail dropped). Prefer fixing or re-exporting this file."
+        )
+    if not isinstance(data, list):
+        raise ValueError(f"Expected JSON array in {json_path}, got {type(data).__name__}")
+    return data
+
 
 def compute_rel_transform(pose: np.ndarray) -> tuple:
 
@@ -221,13 +260,13 @@ def _ensure_hand_trajectory_csv(demo_dir: Path, hand: str, force_regenerate: boo
     all_entries = []
     for json_path in json_files:
         try:
-            with open(json_path, "r") as f:
-                pose_list = json.load(f)
-                all_entries.extend(pose_list)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Failed to parse JSON file {json_path}: {e}. This might be due to corrupted data or invalid JSON format.")
+            pose_list = _load_quest_pose_json_array(json_path)
+            all_entries.extend(pose_list)
         except Exception as e:
-            raise RuntimeError(f"Error reading JSON file {json_path}: {e}")
+            print(
+                f"  [WARN] Skipping unreadable quest pose file {json_path}: {e}"
+            )
+            continue
     
     # 批量提取数据并转换
     print(f"  [INFO] Processing {len(all_entries)} pose entries...")

@@ -8,6 +8,26 @@ LeRobot v2.1 数据集合并工具
 示例:
     python merge_lerobot.py merged_dataset sample_blue_clean sample_green_clean
 
+    
+python Data_collection/vitamin_b_data_collection_pipeline/merge_lerobot.py \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk000 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk001 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk002 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk003 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk004 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk005 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk006 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk007 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/blue_clean_middle_0608_chunk008 
+
+
+
+python Data_collection/vitamin_b_data_collection_pipeline/merge_lerobot.py \
+/home/ckyljl/.cache/huggingface/lerobot/eric/white_smash_right_0611 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/white_smash_right_0611_chunk000 \
+/home/ckyljl/.cache/huggingface/lerobot/eric/white_smash_right_0611_chunk001
+
 每个数据集目录结构:
     <dataset>/
     ├── meta/

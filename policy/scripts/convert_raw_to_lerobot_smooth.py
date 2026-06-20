@@ -6,13 +6,30 @@
 流程: Raw Data (demos + dataset_plan.pkl) → LeRobot 格式
 替代原流程: Raw Data → 08_generate_replay_buffer → .zarr.zip → convert_zarr_to_lerobot_smooth → LeRobot
 
-分段转换后合并：见 policy/scripts/run_convert_chunks.sh 与 policy/scripts/merge_lerobot_repos.py
+分段转换后合并：见 policy/scripts/run_convert_chunks.sh 与 policy/scripts/merge_lerobot_repos.py。
+续跑同一 output_repo_id：已写到 .../eric/<base>_chunkNNN 后，下一段用
+  episode_begin = (NNN + 1) * chunk_size，
+  chunk_index_offset = NNN + 1
+（chunk_size 须与之前分段一致；仅重跑某一 chunk 时用 episode_end = begin + chunk_size。）
 
 单独使用方法：
-python policy/scripts/convert_raw_to_lerobot_smooth.py \
-  --task_name <你的任务名> \
-  --output_repo_id chaoyi/<你的repo名> \
-  --chunk_size 30
+python policy/scripts/convert_raw_to_lerobot_smooth.py --task_name <你的任务名>
+
+多数默认值来自 openpi.training.config.DATA_CONVERT_CONFIG（与 run_data_collection_pipeline_le.py 一致）。
+LeRobot 根目录：DATA_CONVERT_CONFIG.hf_lerobot_home → 环境变量 HF_LEROBOT_HOME（须在 import lerobot 前设置，脚本已处理）。
+LeRobot 体积：lerobot_jpeg_quality 1–100 为 JPEG 临时帧；0 为库默认 PNG。
+
+示例：已在 .../eric/black_smash_0509_r_chunk003 后接着转（chunk_size=50 时 chunk003 为 [150,200)）：
+
+python3 scripts/convert_raw_to_lerobot_smooth.py \
+  --task_name blue_clean_middle_0608 \
+  --output_repo_id blue_clean_middle_0608 \
+  --episode_begin 250 \
+  --chunk_size 50 \
+  --chunk_index_offset 5
+
+YOUR_RAW_DIR 须与 VB-VLA/data/<该名>/dataset_plan.pkl 一致。若只重跑 chunk005：
+--episode_begin 250 --episode_end 300 --chunk_index_offset 5 --overwrite
 """
 
 import argparse
@@ -37,27 +54,99 @@ from scipy.ndimage import gaussian_filter1d
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+_POLICY_SRC = PROJECT_ROOT / "policy" / "src"
+if _POLICY_SRC.is_dir() and str(_POLICY_SRC) not in sys.path:
+    sys.path.insert(0, str(_POLICY_SRC))
+
+# 必须在 import lerobot 之前设置 HF_LEROBOT_HOME（lerobot.constants 会读环境变量）
+try:
+    from openpi.training import config as training_config
+    HAS_TRAINING_CONFIG = True
+    _dcc0 = getattr(training_config, "DATA_CONVERT_CONFIG", None)
+    _hf0 = getattr(_dcc0, "hf_lerobot_home", None) if _dcc0 is not None else None
+    if _hf0:
+        os.environ["HF_LEROBOT_HOME"] = str(Path(_hf0).expanduser())
+except ImportError:
+    HAS_TRAINING_CONFIG = False
+    training_config = None  # type: ignore[assignment]
 
 from lerobot.common.constants import HF_LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 from utils.pose_util import pose_to_mat, mat_to_pose
 from utils.config_utils import get_mandatory_config
 
-# 尝试导入 training config（用于获取 state_dim, action_dim）
-try:
-    from openpi.training import config as training_config
-    HAS_TRAINING_CONFIG = True
-except ImportError:
-    HAS_TRAINING_CONFIG = False
-
+# 默认值与 openpi.training.config.DATA_CONVERT_CONFIG 对齐（无 config 时用下列字面量）
 _DEFAULT_SINGLE_ARM = False
-_DEFAULT_IMAGE_WRITER_THREADS = 1
-_DEFAULT_IMAGE_WRITER_PROCESSES = 1
+_DEFAULT_IMAGE_WRITER_THREADS = 6
+_DEFAULT_IMAGE_WRITER_PROCESSES = 3
+_DEFAULT_LEROBOT_JPEG_QUALITY = 94
+_DEFAULT_FPS = 30
+_DEFAULT_SMOOTH_SIGMA = 1.0
+_DEFAULT_NO_STATE = False
+_DEFAULT_USE_TACTILE_IMG = True
+_DEFAULT_USE_MASK = False
+_DEFAULT_USE_INPAINT_TAG = True
+_DEFAULT_TAG_SCALE = 1.3
+_DEFAULT_FISHEYE_RADIUS = 390
+_DEFAULT_FISHEYE_CENTER = None  # type: Optional[tuple]
+_DEFAULT_FISHEYE_FILL_COLOR = [0, 0, 0]
+_DEFAULT_EPISODE_BEGIN = 0
+_DEFAULT_EPISODE_END = None  # type: Optional[int]
+_DEFAULT_CHUNK_SIZE = 30
+_DEFAULT_LEROBOT_OVERWRITE = False
+_DEFAULT_VISUAL_OUT = (224, 224)
+_DEFAULT_TACTILE_OUT = (224, 224)
+_DEFAULT_STATE_DIM: Optional[int] = None
+_DEFAULT_ACTION_DIM: Optional[int] = None
 if HAS_TRAINING_CONFIG and hasattr(training_config, "DATA_CONVERT_CONFIG"):
     _dcc = training_config.DATA_CONVERT_CONFIG
     _DEFAULT_SINGLE_ARM = bool(_dcc.single_arm)
     _DEFAULT_IMAGE_WRITER_THREADS = int(_dcc.image_writer_threads)
     _DEFAULT_IMAGE_WRITER_PROCESSES = int(_dcc.image_writer_processes)
+    _DEFAULT_LEROBOT_JPEG_QUALITY = int(getattr(_dcc, "lerobot_jpeg_quality", 94))
+    _DEFAULT_FPS = int(_dcc.fps)
+    _DEFAULT_SMOOTH_SIGMA = float(_dcc.smooth_sigma)
+    _DEFAULT_NO_STATE = bool(_dcc.no_state)
+    _DEFAULT_USE_TACTILE_IMG = bool(_dcc.use_tactile_img)
+    _DEFAULT_USE_MASK = bool(_dcc.use_mask)
+    _DEFAULT_USE_INPAINT_TAG = bool(_dcc.use_inpaint_tag)
+    _DEFAULT_TAG_SCALE = float(_dcc.tag_scale)
+    _DEFAULT_FISHEYE_RADIUS = int(_dcc.fisheye_mask_radius)
+    _DEFAULT_FISHEYE_CENTER = _dcc.fisheye_mask_center
+    _DEFAULT_FISHEYE_FILL_COLOR = list(_dcc.fisheye_mask_fill_color)
+    _DEFAULT_EPISODE_BEGIN = int(_dcc.episode_begin)
+    _DEFAULT_EPISODE_END = _dcc.episode_end
+    _DEFAULT_CHUNK_SIZE = int(getattr(_dcc, "lerobot_chunk_size", 30))
+    _DEFAULT_LEROBOT_OVERWRITE = bool(getattr(_dcc, "lerobot_overwrite", False))
+    _DEFAULT_VISUAL_OUT = tuple(_dcc.visual_out_res)
+    _DEFAULT_TACTILE_OUT = tuple(_dcc.tactile_out_res)
+    _DEFAULT_STATE_DIM = getattr(_dcc, "state_dim", None)
+    _DEFAULT_ACTION_DIM = getattr(_dcc, "action_dim", None)
+
+
+def _resolve_output_repo_id(task_name: str, cli_repo_id: Optional[str]) -> str:
+    """CLI > DATA_CONVERT_CONFIG.output_repo_id > 默认 repo_id。
+
+    若 hf_lerobot_home 末级目录已是「命名空间」（不是 huggingface 的 lerobot 根目录名
+    `lerobot`），则默认 repo_id 只用 task_name，避免 .../eric/chaoyi/task 多一层。
+    若 hf_lerobot_home 末级为 `lerobot`（标准缓存根），则沿用 chaoyi/{task_name}。
+    """
+    if cli_repo_id is not None:
+        return cli_repo_id
+    if HAS_TRAINING_CONFIG and hasattr(training_config, "DATA_CONVERT_CONFIG"):
+        dcc = training_config.DATA_CONVERT_CONFIG
+        if getattr(dcc, "output_repo_id", None):
+            return str(dcc.output_repo_id)
+        hfh = getattr(dcc, "hf_lerobot_home", None)
+        if hfh:
+            try:
+                leaf = Path(str(hfh)).expanduser().resolve().name
+                if leaf != "lerobot":
+                    return task_name
+            except Exception:
+                pass
+    return f"chaoyi/{task_name}"
+
 
 from utils.cv_util import (
     get_fisheye_image_transform,
@@ -65,6 +154,47 @@ from utils.cv_util import (
     inpaint_tag,
     draw_fisheye_mask,
 )
+
+
+def _patch_lerobot_jpeg_frame_writer(quality: int) -> None:
+    """让 LeRobot 将临时帧存为 JPEG（并嵌入 Parquet），显著小于默认 PNG。
+
+    需同时改 utils 与 lerobot_dataset 中的 DEFAULT_IMAGE_PATH 绑定，以及两处 write_image 引用。
+    """
+    if quality < 1 or quality > 100:
+        return
+
+    import PIL.Image
+    import lerobot.common.datasets.image_writer as lerobot_iw
+    import lerobot.common.datasets.lerobot_dataset as lerobot_ld
+    import lerobot.common.datasets.utils as lerobot_utils
+
+    _jpg_path = "images/{image_key}/episode_{episode_index:06d}/frame_{frame_index:06d}.jpg"
+    lerobot_utils.DEFAULT_IMAGE_PATH = _jpg_path
+    lerobot_ld.DEFAULT_IMAGE_PATH = _jpg_path
+
+    def write_image_jpeg(image, fpath: Path) -> None:
+        try:
+            if isinstance(image, np.ndarray):
+                img = lerobot_iw.image_array_to_pil_image(image)
+            elif isinstance(image, PIL.Image.Image):
+                img = image
+            else:
+                raise TypeError(f"Unsupported image type: {type(image)}")
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(
+                fpath,
+                format="JPEG",
+                quality=int(quality),
+                optimize=False,
+                subsampling=2,
+            )
+        except Exception as e:
+            print(f"Error writing JPEG image {fpath}: {e}")
+
+    lerobot_iw.write_image = write_image_jpeg
+    lerobot_ld.write_image = write_image_jpeg
 
 
 # ============================================================================
@@ -179,6 +309,45 @@ def _get_hand_position_idx(usage_name: str, task: dict) -> int:
             return 1
         return task.get("hand_position_idx", 0)
     return task.get("hand_position_idx", 0)
+
+
+def _scale_corners_to_target_image(
+    corners, det_image_size: Optional[tuple], target_wh: tuple
+) -> np.ndarray:
+    """Scale ArUco corners from detection image size to current image size."""
+    arr = np.asarray(corners, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        return arr
+
+    tgt_w, tgt_h = int(target_wh[0]), int(target_wh[1])
+    if tgt_w <= 0 or tgt_h <= 0:
+        return arr
+
+    if not det_image_size:
+        # Backward-compat fallback for old tag_detection pkl:
+        # if corners are obviously larger than current image, assume they came from
+        # raw center visual crop (1280x800 from 3840x800).
+        max_x = float(np.max(arr[:, 0])) if arr.size else 0.0
+        max_y = float(np.max(arr[:, 1])) if arr.size else 0.0
+        if max_x > tgt_w * 1.2 or max_y > tgt_h * 1.2:
+            det_w, det_h = 1280, 800
+        else:
+            return arr
+    else:
+        det_w, det_h = int(det_image_size[0]), int(det_image_size[1])
+
+    if det_w <= 0 or det_h <= 0:
+        return arr
+
+    sx = float(tgt_w) / float(det_w)
+    sy = float(tgt_h) / float(det_h)
+    if sx == 1.0 and sy == 1.0:
+        return arr
+
+    scaled = arr.copy()
+    scaled[:, 0] *= sx
+    scaled[:, 1] *= sy
+    return scaled
 
 
 # ============================================================================
@@ -306,10 +475,15 @@ def load_episode_from_raw(
                 if use_inpaint_tag and tag_detection_results is not None and frame_idx < len(tag_detection_results):
                     this_det = tag_detection_results[frame_idx]
                     current_frame_corners = []
+                    det_image_size = this_det.get("det_image_size")
                     if "tag_dict" in this_det and this_det["tag_dict"]:
                         for tag_id, tag_info in this_det["tag_dict"].items():
                             if "corners" in tag_info:
-                                corners = tag_info["corners"]
+                                corners = _scale_corners_to_target_image(
+                                    corners=tag_info["corners"],
+                                    det_image_size=det_image_size,
+                                    target_wh=(img.shape[1], img.shape[0]),
+                                )
                                 current_frame_corners.append(corners)
                                 last_detected_corners[tag_id] = corners
                     for tag_id, cached_corners in last_detected_corners.items():
@@ -448,11 +622,12 @@ def main():
     parser.add_argument("--output_repo_id", type=str, default=None, help="输出 repo_id，默认 chaoyi/{task_name}")
     parser.add_argument(
         "--overwrite",
-        action="store_true",
-        help="若 LeRobot 输出目录已存在则先删除（默认 ~/.cache/huggingface/lerobot/<repo_id>）",
+        action=argparse.BooleanOptionalAction,
+        default=_DEFAULT_LEROBOT_OVERWRITE,
+        help="若 LeRobot 输出目录已存在则先删除（默认与 DATA_CONVERT_CONFIG.lerobot_overwrite 一致）",
     )
     # ---- Conversion settings ----
-    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--fps", type=int, default=_DEFAULT_FPS)
     parser.add_argument("--language_instruction", type=str, nargs="+", default=None)
     parser.add_argument(
         "--single_arm",
@@ -460,23 +635,50 @@ def main():
         default=_DEFAULT_SINGLE_ARM,
         help="单臂模式（默认与 DATA_CONVERT_CONFIG.single_arm 一致；可用 --no-single_arm 强制双臂）",
     )
-    parser.add_argument("--smooth_sigma", type=float, default=1.0)
+    parser.add_argument("--smooth_sigma", type=float, default=_DEFAULT_SMOOTH_SIGMA)
     parser.add_argument(
         "--no_state",
-        action="store_true",
-        default=False,
-        help="no_state模式（默认False：保留完整state)",
+        action=argparse.BooleanOptionalAction,
+        default=_DEFAULT_NO_STATE,
+        help="no_state 模式（与 DATA_CONVERT_CONFIG.no_state 一致；关闭时用 --no-no_state）",
     )
-    parser.add_argument("--state_dim", type=int, default=None, help="覆盖 state_dim")
-    parser.add_argument("--action_dim", type=int, default=None, help="覆盖 action_dim")
+    parser.add_argument("--state_dim", type=int, default=_DEFAULT_STATE_DIM, help="覆盖 state_dim")
+    parser.add_argument("--action_dim", type=int, default=_DEFAULT_ACTION_DIM, help="覆盖 action_dim")
     # ---- Image processing (masking / inpainting) ----
-    parser.add_argument("--use_tactile_img", action="store_true", default=False)
-    parser.add_argument("--use_mask", action="store_true", default=False)
-    parser.add_argument("--fisheye_radius", type=int, default=390)
-    parser.add_argument("--fisheye_center", type=int, nargs=2, default=None, metavar=("X", "Y"))
-    parser.add_argument("--fisheye_fill_color", type=int, nargs=3, default=[0, 0, 0], metavar=("R", "G", "B"))
-    parser.add_argument("--use_inpaint_tag", action="store_true", default=False)
-    parser.add_argument("--tag_scale", type=float, default=1.3)
+    parser.add_argument(
+        "--use_tactile_img",
+        action=argparse.BooleanOptionalAction,
+        default=_DEFAULT_USE_TACTILE_IMG,
+        help="是否写入触觉图（默认与 DATA_CONVERT_CONFIG.use_tactile_img 一致）",
+    )
+    parser.add_argument(
+        "--use_mask",
+        action=argparse.BooleanOptionalAction,
+        default=_DEFAULT_USE_MASK,
+        help="是否对鱼眼 RGB 画圆遮罩（默认与 DATA_CONVERT_CONFIG.use_mask 一致）",
+    )
+    parser.add_argument("--fisheye_radius", type=int, default=_DEFAULT_FISHEYE_RADIUS)
+    parser.add_argument(
+        "--fisheye_center",
+        type=int,
+        nargs=2,
+        default=_DEFAULT_FISHEYE_CENTER,
+        metavar=("X", "Y"),
+    )
+    parser.add_argument(
+        "--fisheye_fill_color",
+        type=int,
+        nargs=3,
+        default=_DEFAULT_FISHEYE_FILL_COLOR,
+        metavar=("R", "G", "B"),
+    )
+    parser.add_argument(
+        "--use_inpaint_tag",
+        action=argparse.BooleanOptionalAction,
+        default=_DEFAULT_USE_INPAINT_TAG,
+        help="是否对 ArUco 做 inpaint（默认与 DATA_CONVERT_CONFIG.use_inpaint_tag 一致）",
+    )
+    parser.add_argument("--tag_scale", type=float, default=_DEFAULT_TAG_SCALE)
     parser.add_argument(
         "--image_writer_threads",
         type=int,
@@ -490,24 +692,46 @@ def main():
         help="LeRobot 图像写入子进程数（过大易 OOM / exit -9）",
     )
     parser.add_argument(
+        "--lerobot-jpeg-quality",
+        type=int,
+        default=_DEFAULT_LEROBOT_JPEG_QUALITY,
+        help="LeRobot 写盘临时帧：1–100 为 JPEG quality（显著减小 Parquet）；0 为库默认 PNG",
+    )
+    parser.add_argument(
         "--episode_begin",
         type=int,
-        default=0,
-        help="只转换 plan 中 [begin, end) 区间；用于分段跑，每段用不同 --output_repo_id",
+        default=_DEFAULT_EPISODE_BEGIN,
+        help="只转换 plan 中 [begin, end) 区间（默认与 DATA_CONVERT_CONFIG.episode_begin 一致）",
     )
     parser.add_argument(
         "--episode_end",
         type=int,
-        default=None,
-        help="与 episode_begin 搭配，end 为开区间；省略则到全集末尾",
+        default=_DEFAULT_EPISODE_END,
+        help="与 episode_begin 搭配，end 为开区间；默认与 DATA_CONVERT_CONFIG.episode_end（可为 None）",
     )
     parser.add_argument(
         "--chunk_size",
         type=int,
-        default=30,
-        help="自动分段转换时每段 episode 数（默认 30）",
+        default=_DEFAULT_CHUNK_SIZE,
+        help="自动分段转换时每段 episode 数（默认与 DATA_CONVERT_CONFIG.lerobot_chunk_size 一致）",
+    )
+    parser.add_argument(
+        "--chunk_index_offset",
+        type=int,
+        default=0,
+        help=(
+            "续跑时 LeRobot 分段目录后缀起点：本 run 的第 j 个分段写入 "
+            "_chunk{j + offset:03d}（与从 0 跑满全集时的命名对齐）。"
+            "例 chunk_size=50、--episode_begin 200 时设 4，则从 black_smash_01_chunk004 起写。"
+        ),
     )
     args = parser.parse_args()
+
+    if int(args.lerobot_jpeg_quality) > 0:
+        _patch_lerobot_jpeg_frame_writer(int(args.lerobot_jpeg_quality))
+        print(f"LeRobot 临时帧将使用 JPEG quality={int(args.lerobot_jpeg_quality)}（.jpg → 嵌入 Parquet）")
+    else:
+        print("LeRobot 临时帧使用库默认 PNG（--lerobot-jpeg-quality 0）")
 
     data_dir = PROJECT_ROOT / "data"
     task_name = args.task_name
@@ -532,10 +756,14 @@ def main():
     if args.chunk_size < 1:
         print(f"错误: chunk_size 必须 >= 1，当前为 {args.chunk_size}")
         sys.exit(1)
+    chunk_index_offset = int(args.chunk_index_offset)
+    if chunk_index_offset < 0:
+        print(f"错误: chunk_index_offset 必须 >= 0，当前为 {args.chunk_index_offset!r}")
+        sys.exit(1)
 
-    # 图像分辨率：01_crop_img.py 已将图像 resize 到目标尺寸，此处直接使用标准尺寸
-    visual_out_res = (224, 224)
-    tactile_out_res = (224, 224)
+    # 图像分辨率：与 DATA_CONVERT_CONFIG.visual_out_res / tactile_out_res 一致（通常由 01_crop_img 对齐）
+    visual_out_res = _DEFAULT_VISUAL_OUT
+    tactile_out_res = _DEFAULT_TACTILE_OUT
     use_mask = args.use_mask
     use_inpaint_tag = args.use_inpaint_tag
     use_tactile_img = args.use_tactile_img
@@ -548,21 +776,20 @@ def main():
             "fill_color": args.fisheye_fill_color,
         }
 
-    # 01_crop_img.py 已将所有图像 resize 到 224x224；结构信息用全集第 0 集即可
+    # 图像尺寸与 visual_out_res 一致；结构信息用全集第 0 集即可
     first_episode = plan_full[0]
     visual_input_res = visual_out_res
     tactile_input_res = tactile_out_res
 
-    output_repo_id = args.output_repo_id or f"chaoyi/{task_name}"
+    output_repo_id = _resolve_output_repo_id(task_name, args.output_repo_id)
     if args.language_instruction is not None:
-        language_instruction = args.language_instruction
+        language_instruction = list(args.language_instruction)
+    elif HAS_TRAINING_CONFIG and hasattr(training_config, "DATA_CONVERT_CONFIG"):
+        language_instruction = list(training_config.DATA_CONVERT_CONFIG.language_instruction)
+    elif HAS_TRAINING_CONFIG and hasattr(training_config, "DATA_CONVERT_PROMPT"):
+        language_instruction = list(training_config.DATA_CONVERT_PROMPT)
     else:
-        # Prefer the global prompt defined in training config so the pipeline
-        # and this script stay consistent by default.
-        if HAS_TRAINING_CONFIG and hasattr(training_config, "DATA_CONVERT_PROMPT"):
-            language_instruction = list(training_config.DATA_CONVERT_PROMPT)
-        else:
-            language_instruction = ["perform manipulation task"]
+        language_instruction = ["perform manipulation task"]
 
     n_grippers = len(first_episode["grippers"])
     n_cameras = len(first_episode["cameras"])
@@ -582,15 +809,17 @@ def main():
         if args.action_dim is not None:
             action_dim = args.action_dim
 
-    img_size = (224, 224, 3)  # LeRobot 标准
+    img_size = (visual_out_res[0], visual_out_res[1], 3)
 
     print(f"\n{'='*60}")
     print("原始数据 → LeRobot 直接转换（自动分段）")
     print(f"输入: {input_path}")
-    print(f"输出基名: {output_repo_id}")
+    print(f"HF_LEROBOT_HOME: {HF_LEROBOT_HOME}")
+    print(f"输出基名 (repo_id): {output_repo_id}")
+    print(f"预计数据集根目录: {HF_LEROBOT_HOME / output_repo_id}")
     print(f"Episodes (本次): {len(plan)}, Robots: {num_robots}, Cameras: {num_cameras}")
     print(f"state_dim={state_dim}, action_dim={action_dim}")
-    print(f"chunk_size={args.chunk_size}")
+    print(f"chunk_size={args.chunk_size}, chunk_index_offset={chunk_index_offset}")
     print(
         f"image_writer_threads={args.image_writer_threads}, "
         f"image_writer_processes={args.image_writer_processes}"
@@ -603,16 +832,28 @@ def main():
     n_chunks = (len(plan) + args.chunk_size - 1) // args.chunk_size
     chunk_roots: list[str] = []
 
+    def _chunk_repo_id(chunk_idx: int) -> str:
+        eff = chunk_idx + chunk_index_offset
+        if n_chunks > 1:
+            return f"{output_repo_id}_chunk{eff:03d}"
+        if chunk_index_offset > 0:
+            return f"{output_repo_id}_chunk{eff:03d}"
+        return output_repo_id
+
     for chunk_idx in range(n_chunks):
         c_begin = chunk_idx * args.chunk_size
         c_end = min((chunk_idx + 1) * args.chunk_size, len(plan))
         chunk_plan = plan[c_begin:c_end]
         chunk_global_begin = begin + c_begin
         chunk_global_end = begin + c_end
-        chunk_repo_id = f"{output_repo_id}_chunk{chunk_idx:03d}" if n_chunks > 1 else output_repo_id
+        chunk_repo_id = _chunk_repo_id(chunk_idx)
         out_root = HF_LEROBOT_HOME / chunk_repo_id
 
-        print(f"\n[Chunk {chunk_idx+1}/{n_chunks}] episodes [{chunk_global_begin}, {chunk_global_end})")
+        eff_chunk = chunk_idx + chunk_index_offset
+        print(
+            f"\n[Chunk {chunk_idx+1}/{n_chunks} -> _chunk{eff_chunk:03d}] "
+            f"episodes [{chunk_global_begin}, {chunk_global_end})"
+        )
         print(f"repo_id: {chunk_repo_id}")
         if args.overwrite and out_root.exists():
             print(f"[overwrite] 删除已有输出目录: {out_root}")
