@@ -6,7 +6,7 @@
 # 训练数据名称（用于 repo_id、asset_id、exp_name）
 DATASET_TRAIN_NAME: str = "0118_data_smool"
 # 原始数据任务名（数据采集管线：data/{task_name}/）
-DATASET_RAW_TASK_NAME: str = "test2"
+DATASET_RAW_TASK_NAME: str = "test_clean"
 # LeRobot 仓库命名空间（如 chaoyi）
 DATASET_REPO_NAMESPACE: str = "eric"
 
@@ -764,7 +764,7 @@ DATA_CONVERT_CONFIG = DataConvertConfig(
     visual_cam_latency=0.101,
     pose_latency=0.002,
     use_tactile_img=True,
-    hf_lerobot_home="/home/ckyljl/.cache/huggingface/lerobot/eric",
+    hf_lerobot_home="/home/typhon/.cache/huggingface/lerobot/eric",
     output_repo_id=None,
     fps=30,
     language_instruction=list(DATA_CONVERT_PROMPT),

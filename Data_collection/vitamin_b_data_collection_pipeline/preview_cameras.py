@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 实时预览相机图像脚本
-相机设备路径与图像参数以本文件下方「默认相机配置」为准，不读 YAML。
+相机设备路径与图像参数默认来自 policy/src/openpi/training/config.py → DATA_CONVERT_CONFIG
+（与 00_get_data.py 一致）。
 
 有 GUI 时：按 Q 退出。
 无 GUI（opencv-python-headless 等）：自动将左右拼接图写入 --output 指定路径，
@@ -13,44 +14,22 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import cv2
 import numpy as np
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "policy" / "src"))
 
 from utils.camera_device import V4L2Camera
-
-# ---------------------------------------------------------------------------
-# 默认相机配置（原 Data_collection/config/VB_task_config.yaml 中 recorder 相机段）
-# 预览脚本只读此处；00_get_data.py --cfg 若省略 camera 段也会用此处补全。
-# ---------------------------------------------------------------------------
-PREVIEW_TASK_TYPE: str = "bimanual"  # single or bimanual
-PREVIEW_SINGLE_HAND_SIDE: str = "left"  # left or right，仅 single 时有效
-
-DEFAULT_CAMERA_PATHS: Dict[str, str] = {
-    "left_hand": "/dev/cam_left",
-    "right_hand": "/dev/cam_right",
-}
+from openpi.training.config import DATA_CONVERT_CONFIG, data_convert_config_to_recorder_omegaconf
 
 # 兼容尚未配置 udev 软链接的场景：稳定路径不存在时回退到旧 video 节点。
 LEGACY_CAMERA_PATHS: Dict[str, str] = {
     "left_hand": "/dev/video2",
     "right_hand": "/dev/video4",
-}
-
-DEFAULT_RECORDER_CAMERA: Dict[str, Any] = {
-    "format": "MJPG",
-    "width": 3840,
-    "height": 800,
-    "auto_exposure": 3,  # 1=auto, 3=manual
-    "exposure": 170,
-    "auto_white_balance": 0,  # 0=manual, 1=auto
-    "wb_temperature": 4600,
-    "brightness": 0,
-    "gain": 40,
-    "gamma": 50,
 }
 
 
@@ -133,6 +112,7 @@ class CameraPreview:
     def __init__(
         self,
         *,
+        config=None,
         use_gui: Optional[bool] = None,
         headless_output: Path = Path("/tmp/vb_camera_preview.jpg"),
         headless_interval: float = 0.15,
@@ -140,9 +120,18 @@ class CameraPreview:
         task_type: Optional[str] = None,
         single_hand_side: Optional[str] = None,
     ):
-        self._preview_task_type = task_type if task_type is not None else PREVIEW_TASK_TYPE
+        self._config = (
+            config
+            if config is not None
+            else data_convert_config_to_recorder_omegaconf(DATA_CONVERT_CONFIG)
+        )
+        self._preview_task_type = (
+            task_type if task_type is not None else self._config.task.type
+        )
         self._preview_single_side = (
-            single_hand_side if single_hand_side is not None else PREVIEW_SINGLE_HAND_SIDE
+            single_hand_side
+            if single_hand_side is not None
+            else getattr(self._config.task, "single_hand_side", "left")
         )
         self.cameras: Dict[str, CameraConfig] = self._load_cameras()
         self.camera_instances: Dict[str, V4L2Camera] = {}
@@ -163,16 +152,32 @@ class CameraPreview:
         self._fps_tick: Dict[str, int] = {}
 
     def _load_cameras(self) -> Dict[str, CameraConfig]:
-        """从本模块默认常量加载相机配置"""
+        """从 config.py (DATA_CONVERT_CONFIG) 加载相机配置"""
+        cam_cfg = self._config.recorder.camera
+        paths_cfg = self._config.recorder.camera_paths
         task_type = self._preview_task_type
         single_side = self._preview_single_side
-        paths_cfg = DEFAULT_CAMERA_PATHS
-        settings = dict(DEFAULT_RECORDER_CAMERA)
+
+        settings = {
+            "format": getattr(cam_cfg, "format", "MJPG"),
+            "width": cam_cfg.width,
+            "height": cam_cfg.height,
+            "auto_exposure": getattr(cam_cfg, "auto_exposure", 1),
+            "exposure": getattr(cam_cfg, "exposure", None),
+            "auto_white_balance": getattr(cam_cfg, "auto_white_balance", 1),
+            "wb_temperature": getattr(cam_cfg, "wb_temperature", None),
+            "brightness": getattr(cam_cfg, "brightness", 0),
+            "gain": getattr(cam_cfg, "gain", 100),
+            "gamma": getattr(cam_cfg, "gamma", 100),
+        }
 
         if task_type == "single":
             paths = {f"{single_side}_hand": paths_cfg[f"{single_side}_hand"]}
         else:
-            paths = {"left_hand": paths_cfg["left_hand"], "right_hand": paths_cfg["right_hand"]}
+            paths = {
+                "left_hand": paths_cfg.left_hand,
+                "right_hand": paths_cfg.right_hand,
+            }
 
         cameras = {}
         for name, path in paths.items():
@@ -183,7 +188,10 @@ class CameraPreview:
                 resolved_path = fallback
             cameras[name] = CameraConfig(name=name, path=path, **settings)
             cameras[name].path = resolved_path
-            print(f"[CONFIG] {name}: {resolved_path} ({settings['width']}x{settings['height']})")
+            print(
+                f"[CONFIG] {name}: {resolved_path} "
+                f"({settings['width']}x{settings['height']}) [config.py]"
+            )
 
         return cameras
 
@@ -436,7 +444,7 @@ def main():
     parser.add_argument(
         "--single",
         action="store_true",
-        help="只打开一只手相机（与 --hand 配合；默认仍读文件里的 PREVIEW_TASK_TYPE）",
+        help="只打开一只手相机（覆盖 config.py 中的 task_type，与 --hand 配合）",
     )
     parser.add_argument(
         "--hand",

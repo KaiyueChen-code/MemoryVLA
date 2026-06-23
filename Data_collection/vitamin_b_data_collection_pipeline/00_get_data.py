@@ -23,8 +23,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "policy" / "src"))
 
-from openpi.training.config import DATA_CONVERT_CONFIG, data_convert_config_to_recorder_omegaconf
 from utils.camera_device import V4L2Camera
+from openpi.training.config import DATA_CONVERT_CONFIG, data_convert_config_to_recorder_omegaconf
 
 
 class StatusBoard:

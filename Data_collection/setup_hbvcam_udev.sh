@@ -25,8 +25,8 @@ set -e
 RULE_FILE="/etc/udev/rules.d/99-hbvcam.rules"
 
 # Defaults: HBVCAM on root hub ports -3 and -4.3 (see v4l2-ctl --list-devices).
-LEFT_ID_PATH_DEFAULT="pci-0000:00:14.0-usb-0:4.3:1.0"
-RIGHT_ID_PATH_DEFAULT="pci-0000:00:14.0-usb-0:3:1.0"
+LEFT_ID_PATH_DEFAULT="pci-0000:80:14.0-usb-0:3:1.0"
+RIGHT_ID_PATH_DEFAULT="pci-0000:80:14.0-usb-0:11.3:1.0"
 
 LEFT_ID_PATH="${LEFT_ID_PATH:-$LEFT_ID_PATH_DEFAULT}"
 RIGHT_ID_PATH="${RIGHT_ID_PATH:-$RIGHT_ID_PATH_DEFAULT}"

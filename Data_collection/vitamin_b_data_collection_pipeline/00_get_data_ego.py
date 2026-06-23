@@ -23,9 +23,12 @@ from omegaconf import OmegaConf
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(PROJECT_ROOT))
 sys.path.append(str(PROJECT_ROOT / "policy" / "src"))
+sys.path.append(str(PROJECT_ROOT / "Data_selector" / "src"))
 
 from utils.camera_device import V4L2Camera
 from openpi.training.config import DATA_CONVERT_CONFIG, data_convert_config_to_recorder_omegaconf
+from sync_validate import print_sync_report, validate_demo_sync
+from sync_timing import load_default_latencies
 
 
 QUEST_EGO_ROOT = "/sdcard/DCIM/SpatialMP4"
@@ -926,12 +929,22 @@ class CombinedRunner:
         adb_command: str = "adb",
         ego_wait_timeout_s: float = 120.0,
         auto_adb_forward: bool = True,
+        sync_check: bool = True,
+        visual_cam_latency: Optional[float] = None,
+        pose_latency: Optional[float] = None,
     ):
         self.config = config
         self.status_board = StatusBoard()
         self.status_board.set_demo_status("Idle")
         self.image_recorder = DataRecorder(config, status_board=self.status_board)
         self.enable_pose = enable_pose
+        self.sync_check = sync_check
+        if visual_cam_latency is None or pose_latency is None:
+            cfg_visual, cfg_pose = load_default_latencies()
+            visual_cam_latency = cfg_visual if visual_cam_latency is None else visual_cam_latency
+            pose_latency = cfg_pose if pose_latency is None else pose_latency
+        self.visual_cam_latency = float(visual_cam_latency)
+        self.pose_latency = float(pose_latency)
         self.adb_command = adb_command
         self.ego_puller = (
             QuestEgoPuller(adb_command=adb_command, wait_timeout_s=ego_wait_timeout_s)
@@ -1011,7 +1024,32 @@ class CombinedRunner:
         stats = self.image_recorder.stop_recording()
         if self.ego_puller:
             self.ego_puller.pull_latest_for_demo(demo_dir)
+        if self.sync_check and demo_dir is not None:
+            self._run_sync_check(demo_dir)
         return stats
+
+    def _run_sync_check(self, demo_dir: Path) -> None:
+        print("\n[SYNC] Checking UMI / pose / ego alignment...")
+        result = validate_demo_sync(
+            demo_dir,
+            visual_cam_latency=self.visual_cam_latency,
+            pose_latency=self.pose_latency,
+            require_ego=self.ego_puller is not None,
+        )
+        print_sync_report(result)
+        if result.ok:
+            self.status_board.set_demo_status(
+                f"Demo #{self.image_recorder.demo_count} OK (sync pass)"
+            )
+        else:
+            self.status_board.set_demo_status(
+                f"Demo #{self.image_recorder.demo_count} SYNC FAIL — discard or re-record"
+            )
+            print(
+                "[SYNC][WARN] This demo is NOT aligned for training. "
+                "Re-record or run sync viewer to inspect."
+            )
+        print()
     
     def _send_fps_updates(self):
         """Collect and send FPS updates to Quest."""
@@ -1082,6 +1120,23 @@ def main():
     )
     parser.add_argument("--control-host", type=str, default=None, help="Override control host")
     parser.add_argument("--control-port", type=int, default=None, help="Override control port")
+    parser.add_argument(
+        "--no-sync-check",
+        action="store_true",
+        help="Skip automatic UMI/pose/ego alignment check after each demo",
+    )
+    parser.add_argument(
+        "--visual-cam-latency",
+        type=float,
+        default=None,
+        help="Override visual_cam_latency for post-demo sync check (default: config.py)",
+    )
+    parser.add_argument(
+        "--pose-latency",
+        type=float,
+        default=None,
+        help="Override pose_latency for post-demo sync check (default: config.py)",
+    )
     args = parser.parse_args()
 
     try:
@@ -1108,6 +1163,9 @@ def main():
             adb_command=args.adb_command,
             ego_wait_timeout_s=args.ego_wait_timeout,
             auto_adb_forward=not args.no_adb_forward,
+            sync_check=not args.no_sync_check,
+            visual_cam_latency=args.visual_cam_latency,
+            pose_latency=args.pose_latency,
         )
         runner.run()
 
