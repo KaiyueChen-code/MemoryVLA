@@ -1,5 +1,7 @@
 # Data folders
-data/
+/data/
+/datasets/
+/runs/
 wandb/
 checkpoints/
 eval_obs_data/
@@ -51,3 +53,22 @@ Thumbs.db
 .venv/
 .venv-*/
 .hf_cache/
+
+# MemoryVLA local artifacts
+MemoryVLA/pretrained/
+MemoryVLA/runs/
+
+# Large experiment artifacts / model weights
+*.tar
+*.tar.gz
+*.tgz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.npz
+*.parquet
+*.mp4
+*.avi
+*.mov
